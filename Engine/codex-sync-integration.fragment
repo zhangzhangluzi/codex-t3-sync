@@ -236,6 +236,9 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	const canAdoptUnscoped = config.profileId === undefined || config.adoptExistingThreads === true;
 	const database = yield* acquireRelease(sync(() => watchT3DatabaseWrites(dbPath)), (current) => sync(() => current?.close()));
 	let connectionVerified = false;
+	// Set once the first sync pass after startup has checked the Codex folder or finished. A command that
+	// waits for it holds T3's thread lock, so the pass takes no thread lock before setting it.
+	let firstPassFinished = false;
 	let invalidRollouts = new Set();
 	const reader = yield* acquireRelease(sync(() => new CodexHistoryReader(config)), (current) => sync(() => current.close()));
 	const changesMonitor = yield* acquireRelease(sync(() => new CodexChangeMonitor(codexHome)), (current) => sync(() => current.close()));
@@ -350,6 +353,12 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		if (entry.native_id !== null && invalidRollouts.has(entry.native_id)) return "这条对话的文件在绑定目录之外。请先核对 Codex 会话目录。";
 		const usesCodex = (requestedProvider ?? entry.provider) === providerInstanceId;
 		if (entry.home === null && !usesCodex) return null;
+		// Right after the background restarts (for example after 更新同步组件), T3 continues the chats the
+		// restart interrupted before the first check of the Codex folder is done. Wait for that check
+		// instead of rejecting them, so they continue by themselves.
+		for (let waited = 0; !connectionVerified && !firstPassFinished && waited < 60000; waited += 500) {
+			yield* getSource(() => new Promise((resolve) => setTimeout(resolve, 500)));
+		}
 		if (!connectionVerified || !codexDirectoryMatches(config) ||
 			(yield* providerHome(yield* settingsService.getSettings)) !== codexHome) {
 			return "请在 Codex T3 Sync 中验证会话目录，完成后再操作这条对话。";
@@ -3063,9 +3072,6 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			request.codexHome === codexHome && request.providerInstanceId === providerInstanceId);
 		const historyRequests = requests.filter(historyRequest);
 		const forceRequests = requests.filter(forceContinueRequest);
-		if (forceRequests.length > 0) {
-			yield* processForceContinue(forceRequests).pipe(catchCause(() => report("Could not handle the force-continue requests")));
-		}
 		change.rescan ||= requests.some((request) => !imageRequest(request) && request.codexHome === codexHome) ||
 			!connectionVerified || previousControls !== currentControls || codexDirectoryChanging(config);
 		previousControls = currentControls;
@@ -3097,6 +3103,10 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		for (const _ of invalidRollouts) note("messages", "foreignRollout");
 		connectionVerified = true;
 		passConnectionChecked = true;
+		firstPassFinished = true;
+		if (forceRequests.length > 0) {
+			yield* processForceContinue(forceRequests).pipe(catchCause(() => report("Could not handle the force-continue requests")));
+		}
 		if (codexDirectoryChanging(config)) {
 			codexConnectionScope = null;
 			phase = foreignRollouts.size > 0 ? "attention" : "verifyingDirectory";
@@ -3399,6 +3409,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				note("connection", "nativeReadFailed");
 				return report("Local Codex history sync will retry");
 			}));
+			firstPassFinished = true;
 			const issueCodes = new Set(issues.keys());
 			const issueTime = Date.now();
 			for (const [key, issue] of issues) {
