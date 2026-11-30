@@ -10,6 +10,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const desktopProjectMappingKey = 'app-server-project-id-by-legacy-project-id-by-host';
+const nativeThreadIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const reviewRequestName = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/;
+const reviewActions = new Set([
+  'checkProject', 'repairProject', 'keepProject', 'retryTranscript',
+  'recheckInboundImage', 'repairInboundImage', 'restoreHistory',
+]);
 
 export async function readT3ArchiveBytes(file, count, offset) {
   const data = Buffer.alloc(count);
@@ -496,7 +502,7 @@ function t3TranscriptLines(messages, seed = undefined) {
   return { lines, users, assistants, images, unavailable };
 }
 
-export async function writeT3TranscriptRollout(config, thread, messages, attachmentsDir, provider, version, id, canApply) {
+export async function writeT3TranscriptRollout(config, thread, messages, attachmentsDir, provider, version, id, canApply, restoreRequest) {
   const creation = new Date(thread.created_at).toISOString();
   const rendered = await renderT3TranscriptMessages(messages, attachmentsDir);
   const firstBlocked = rendered.findIndex((message) => !message.text && !message.pictures.some((p) => p.url !== null));
@@ -507,25 +513,29 @@ export async function writeT3TranscriptRollout(config, thread, messages, attachm
     messages: rendered.length - ready.length,
     screenshots: rendered.reduce((total, message) => total + message.pictures.length, 0) - images,
   };
+  if (restoreRequest && (unavailable > 0 || remaining.messages > 0 || remaining.screenshots > 0)) return null;
   const header = JSON.stringify({ timestamp: creation, type: 'session_meta', payload: {
     id, session_id: id, timestamp: creation, cwd: thread.workspace_root,
     runtime_workspace_roots: [thread.workspace_root], originator: 'T3 Code', cli_version: version,
     source: 'vscode', model_provider: provider, account_scoped: false, history_mode: 'legacy',
     t3_transcript_source: thread.thread_id, t3_transcript_tracking: 1,
+    ...(restoreRequest ? { t3_history_restore_request: restoreRequest } : {}),
   } });
-  const file = await publishT3Rollout(config.codexHome, id, creation, header + '\n' + lines.join('\n') + '\n', canApply);
+  const file = await publishT3Rollout(config.codexHome, id, creation, header + '\n' + lines.join('\n') + '\n',
+    canApply, Boolean(restoreRequest && thread.archived_at));
   const records = lines.map((line) => JSON.parse(line));
   const indices = new Set(records.flatMap((record, i) => record.t3_transcript_message === undefined ? [] : [i]));
   return { id, file, users, assistants, images, unavailable, remaining, proof: transcriptTurnProof(records, indices) };
 }
 
-async function publishT3Rollout(codexHome, id, creation, contents, canApply = () => true) {
-  const directory = join(codexHome, 'sessions', creation.slice(0, 4), creation.slice(5, 7), creation.slice(8, 10));
+async function publishT3Rollout(codexHome, id, creation, contents, canApply = () => true, archived = false) {
+  const directory = archived ? join(codexHome, 'archived_sessions')
+    : join(codexHome, 'sessions', creation.slice(0, 4), creation.slice(5, 7), creation.slice(8, 10));
   const file = join(directory, 'rollout-' + creation.slice(0, 19).replaceAll(':', '-') + '-' + id + '.jsonl');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const physical = await realpath(directory);
   const subdirectory = relative(codexHome, physical);
-  if (!subdirectory.startsWith('sessions' + sep)) {
+  if (archived ? subdirectory !== 'archived_sessions' : !subdirectory.startsWith('sessions' + sep)) {
     throw new Error('Codex transcript destination is outside the verified session directory');
   }
   // Publishing with a hard link keeps a partial write out of Codex and preserves an existing original.
@@ -742,11 +752,12 @@ function isMigratedT3Transcript(payload) {
     payload.t3_transcript_source === undefined;
 }
 
-async function importedTranscriptTurns(thread, sourceThreadId, codexHome) {
+async function importedTranscriptTurns(thread, sourceThreadId, codexHome, restored = false) {
   const rows = (await readFile(thread.rollout, 'utf8')).trimEnd().split('\n');
   const { payload } = JSON.parse(rows[0]);
   // Codex drops extension fields when converting an imported rollout to paginated history.
-  const migrated = isMigratedT3Transcript(payload) && thread.id === t3TranscriptNativeId(codexHome, sourceThreadId);
+  const migrated = isMigratedT3Transcript(payload) &&
+    (restored || thread.id === t3TranscriptNativeId(codexHome, sourceThreadId));
   if (payload?.id !== thread.id || (!migrated && payload?.t3_transcript_source !== sourceThreadId)) {
     throw new Error('The imported history no longer matches the T3 conversation');
   }
@@ -1032,12 +1043,18 @@ export function codexImageRolloutId(path) {
   return changedRollout.exec(basename(path))?.[1] ?? null;
 }
 
-export async function codexImageHistoryFiles(home, nativeIds) {
+export async function codexImageHistoryFiles(home, nativeIds, strict = false) {
   const files = [];
   for (const name of ['sessions', 'archived_sessions']) {
-    const entries = await readdir(join(home, name), { recursive: true, withFileTypes: true }).catch(() => []);
+    const entries = await readdir(join(home, name), { recursive: true, withFileTypes: true }).catch((error) => {
+      if (strict && error.code !== 'ENOENT') throw error;
+      return [];
+    });
     for (const entry of entries) {
       if (entry.isFile() && nativeIds.has(codexImageRolloutId(entry.name))) files.push(join(entry.parentPath, entry.name));
+      else if (strict && nativeIds.has(codexImageRolloutId(entry.name.replace(/\.zst$/, '')))) {
+        files.push(join(entry.parentPath, entry.name));
+      }
     }
   }
   return files.sort();
@@ -2035,6 +2052,11 @@ export class CodexHistoryReader {
 
   async finishT3TranscriptImport(id, source, destination, proof = undefined) {
     const thread = await this.requireT3Transcript(id, source.thread_id, source.workspace_root);
+    return this.#finishTranscript(thread, source, destination, proof);
+  }
+
+  async #finishTranscript(thread, source, destination, proof) {
+    const id = thread.id;
     if (thread.name !== source.title) await this.#send('thread/name/set', { threadId: id, name: source.title });
     if (destination?.nativeId && thread.projectId == null) {
       const project = await this.readProject(destination.nativeId);
@@ -2057,6 +2079,53 @@ export class CodexHistoryReader {
     }
     if (proof !== undefined && !await this.verifyT3TranscriptVisibility(id, proof)) return { reason: 'transcriptReadback' };
     return { counts: await this.t3TranscriptCounts(id) };
+  }
+
+  async restoreT3History(nativeId, source, messages, attachmentsDir, destination, requestId, canApply) {
+    if (!nativeThreadIdPattern.test(nativeId)) return { state: 'historyRestoreConflict' };
+    const expectedRoot = await realpath(source.workspace_root).catch(() => null);
+    if (expectedRoot !== source.workspace_root) return { state: 'historyRestoreProjectChanged' };
+    const files = await codexImageHistoryFiles(this.config.codexHome, new Set([nativeId]), true);
+    if (files.length > 1) return { state: 'historyRestoreConflict' };
+    let proof;
+    if (files.length === 1) {
+      const file = await this.localRollout(files[0]);
+      if (!file) return { state: 'historyRestoreConflict' };
+      const { payload } = await readRolloutHeader(file);
+      if (payload?.id !== nativeId || payload.t3_transcript_source !== source.thread_id ||
+          payload.t3_history_restore_request !== requestId) return { state: 'historyRestorePresent' };
+      const records = (await readFile(file, 'utf8')).trimEnd().split('\n').slice(1).map((line) => JSON.parse(line));
+      const selected = new Set(records.flatMap((row, index) => row.t3_transcript_message === undefined ? [] : [index]));
+      proof = transcriptTurnProof(records, selected);
+    } else {
+      const defaults = await this.transcriptImportDefaults();
+      const output = await withTranscriptWriter(this.config, nativeId, async (leased) => {
+        if (!leased() || !canApply()) return { state: 'historyRestorePaused' };
+        if (await this.hasNativeThread(nativeId) ||
+            (await codexImageHistoryFiles(this.config.codexHome, new Set([nativeId]), true)).length > 0) {
+          return { state: 'historyRestorePresent' };
+        }
+        const written = await writeT3TranscriptRollout(this.config, source, messages, attachmentsDir,
+          defaults.provider, defaults.version, nativeId, () => leased() && canApply(), requestId);
+        return written === null ? { state: 'historyRestoreSourceIncomplete' } : { proof: written.proof };
+      });
+      if (output.state) return { state: output.state === 'busy' ? 'historyRestoreBusy' : output.state };
+      proof = output.proof;
+    }
+
+    if (!await this.hasNativeThread(nativeId)) return { state: 'historyRestoreIndexing' };
+    const thread = await this.requireLocalThread(nativeId);
+    const archived = relative(this.config.codexHome, thread.path).startsWith('archived_sessions' + sep);
+    if (archived !== Boolean(source.archived_at) || thread.originator !== 'T3 Code' ||
+        (await realpath(thread.cwd).catch(() => null)) !== expectedRoot ||
+        (thread.projectId != null && destination?.nativeId != null && thread.projectId !== destination.nativeId) ||
+        (await readRolloutHeader(thread.path)).payload?.t3_history_restore_request !== requestId) {
+      return { state: 'historyRestoreConflict' };
+    }
+    if (!canApply()) return { state: 'historyRestorePaused' };
+    const verified = await this.#finishTranscript(thread, source, destination, proof);
+    return verified.counts ? { state: 'historyRestored', counts: verified.counts }
+      : { state: verified.reason === 'transcriptWaitingForCodexList' ? 'historyRestoreIndexing' : 'historyRestoreReadback' };
   }
 
   async t3TranscriptCounts(id) {
@@ -2369,8 +2438,15 @@ export class CodexHistoryReader {
     return null;
   }
 
-  async read(thread, paired, transcriptSource, whole = false, after = null) {
+  async read(thread, paired, transcriptSource, whole = false, after = null, restored = undefined) {
     this.#readTurns.delete(thread.id);
+    let restoredTranscript = false;
+    if (restored && transcriptSource === undefined && thread.originator === 'T3 Code') {
+      const { payload } = await readRolloutHeader(thread.rollout);
+      restoredTranscript = (payload?.t3_transcript_source === restored.threadId && Boolean(payload.t3_history_restore_request)) ||
+        (restored.verified && isMigratedT3Transcript(payload));
+      if (restoredTranscript) transcriptSource = restored.threadId;
+    }
     const previous = paired && !whole ? this.#observedTurns.get(thread.id) : undefined;
     const incremental = await this.#turnsSince(thread, previous).catch(() => null);
     const turns = incremental ?? await this.#paged('thread/turns/list', {
@@ -2385,7 +2461,7 @@ export class CodexHistoryReader {
       if (previous?.inode === thread.inode && previous.rollout === thread.rollout && previous.size <= thread.size) {
         excluded = previous.excluded;
       }
-      excluded ??= await importedTranscriptTurns(thread, transcriptSource, this.config.codexHome);
+      excluded ??= await importedTranscriptTurns(thread, transcriptSource, this.config.codexHome, restoredTranscript);
     }
     this.#readTurns.set(thread.id, { anchor, inode: thread.inode, rollout: thread.rollout, size: thread.size, version: thread.version, excluded });
     const eligibleTurns = after === null ? turns : turns.filter((turn) => {

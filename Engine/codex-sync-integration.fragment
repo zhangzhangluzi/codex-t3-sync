@@ -2,6 +2,7 @@
 const codexSyncBusyStatuses = new Set(["queued", "preparing", "starting", "running", "waiting"]);
 let codexConnectionScope = null;
 let checkCodexThreadDirectory = () => succeed(null);
+const missingHistoryKinds = new Set(["missingNative", "missingT3"]);
 const codexDirectoryCommands = new Set([
 	"thread.create", "message.dispatch",
 	"queued-run.start", "queued-run.edit", "queued-message.promote-to-steer", "queue.resume",
@@ -274,6 +275,8 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	let lastChangeKind = useDurableChange ? durableChange.kind : previousChange.kind;
 	let lastFullScanAt = null;
 	let reviewCount = 0;
+	let historyReviewCount = 0;
+	let nextHistoryAudit = 0;
 	let previousControls = null;
 	let previousIssueCodes = new Set();
 	let quietRevision = null;
@@ -358,7 +361,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	let existingOriginsRecorded = false;
 	let initialRolloutCheckpointsRead = false;
 
-	const projectForSource = fn("CodexHistorySync.project")(function* (source, orcaBot) {
+	const projectForSource = fn("CodexHistorySync.project")(function* (source, orcaBot, existingOnly = false) {
 		const registrations = yield* sql`
 			SELECT project.project_id, project.workspace_root, binding.workspace_root AS bound_root,
 				binding.codex_project_id, binding.native_project_key
@@ -393,6 +396,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			const existing = yield* projects.getById(ProjectId.make(project_id));
 			if (isSome(existing)) return existing.value;
 		}
+		if (existingOnly) return null;
 		const key = hashSyncKey(source.workspaceRoot);
 		const projectId = ProjectId.make(`codex-project-${key}`);
 		return yield* projects.create({
@@ -1024,7 +1028,12 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		const mirror = !followup && source.originator === "T3 Code" ? (yield* findTranscriptOwner(source.id))[0] : undefined;
 		const owner = followup ? followup.owner : mirror ?? (yield* sql`
 			SELECT thread.thread_id AS thread_id, thread.deleted_at AS deleted_at,
-				transcript.source_thread_id AS transcript_source
+				transcript.source_thread_id AS transcript_source,
+				(SELECT restored.result FROM codex_sync_reviews restored
+				 WHERE restored.kind='missingNative' AND restored.result IN ('historyRestored','historyRestoreIndexing','historyRestoreReadback')
+					AND restored.thread_id=thread.thread_id AND restored.native_id=pair.native_id
+					AND restored.codex_home=pair.codex_home AND restored.provider_instance_id=pair.provider_instance_id
+				 ORDER BY restored.updated_at DESC LIMIT 1) AS restored_history
 			FROM orchestration_v2_projection_provider_threads AS binding
 			JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = binding.thread_id
 			LEFT JOIN codex_sync_thread_pairs AS pair ON pair.thread_id = thread.thread_id
@@ -1049,7 +1058,9 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		}
 		const { messages: originalMessages, incremental, anchor, previousVersion } = followup ?? (yield* getSource(() =>
 			reader.read(source, owner !== undefined, owner?.transcript_source ?? undefined,
-				checkHistory || (orcaBot !== null && !orca.reviewed), contentStart())));
+				checkHistory || (orcaBot !== null && !orca.reviewed), contentStart(), owner?.restored_history ? {
+					threadId: owner.thread_id, verified: owner.restored_history === "historyRestored"
+				} : undefined)));
 		const firstUser = !incremental && originalMessages.find((message) => message.role === "user");
 		if (orca && firstUser && resemblesOrcaBotKickoff(firstUser) && !orcaBot?.submittedTurns.has(firstUser.turnId)) {
 			// Orca can commit its link after the Codex rollout first becomes visible.
@@ -2479,6 +2490,218 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		}
 	});
 
+	const historyRequest = (request) => request.action === "restoreHistory";
+	const historyPairs = () => sql`
+		SELECT pair.thread_id, pair.native_id, pair.creation_kind, thread.thread_id AS t3_id,
+			thread.deleted_at, thread.title, thread.created_at, thread.archived_at, thread.project_id,
+			project.workspace_root, bound.workspace_root AS bound_root, bound.codex_project_id, bound.native_project_key
+		FROM codex_sync_thread_pairs pair
+		LEFT JOIN orchestration_v2_projection_threads thread ON thread.thread_id=pair.thread_id
+		LEFT JOIN projection_projects project ON project.project_id=thread.project_id AND project.deleted_at IS NULL
+		LEFT JOIN codex_sync_project_bindings bound ON bound.t3_project_id=project.project_id AND bound.codex_home=pair.codex_home
+		WHERE pair.codex_home=${codexHome} AND pair.provider_instance_id=${providerInstanceId}
+			AND pair.history_published=1
+	`;
+	const openHistoryReviews = () => sql`
+		SELECT id, kind, thread_id, native_id, title, created_at, result, request_id
+		FROM codex_sync_reviews WHERE codex_home=${codexHome} AND provider_instance_id=${providerInstanceId}
+			AND kind IN ('missingNative','missingT3') AND state='open'
+	`;
+	const reviewOutcome = (id, result, requestId, closed) => sql`
+		UPDATE codex_sync_reviews SET result=${result}, request_id=${requestId}, updated_at=${Date.now()},
+			state=${closed ? "closed" : "open"}
+		WHERE id=${id} AND codex_home=${codexHome} AND provider_instance_id=${providerInstanceId}
+			AND state='open' AND kind IN ('missingNative','missingT3')
+	`;
+
+	const restoreHistoryToCodex = (row, request) => threadCommands.withLock(ThreadId.make(row.thread_id), gen$1(function* () {
+		const live = (yield* historyPairs()).find((pair) => pair.thread_id === row.thread_id && pair.native_id === row.native_id);
+		if (!live?.t3_id || live.deleted_at !== null) return "historyRestoreSourceChanged";
+		if (!canAssignProject()) return "historyRestorePaused";
+		if (!live.workspace_root) return "historyRestoreProjectChanged";
+		const busy = (yield* sql`
+			SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=${row.thread_id}
+				AND status IN ('queued','preparing','starting','running','waiting') LIMIT 1
+		`)[0];
+		if (busy) return "historyRestoreBusy";
+		const catalog = yield* getSource(() => reader.projectAssignmentCatalog(!usesNativeProjectAPI));
+		const destination = yield* getSource(() => resolveProjectAssignmentTarget(live, catalog));
+		if (live.codex_project_id !== null && destination.nativeId === undefined) return "historyRestoreProjectChanged";
+		const messages = (yield* sql`
+			SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id=${row.thread_id}
+				AND streaming=0 AND role IN ('user','assistant') ORDER BY created_at,rowid
+		`).map(({ payload_json }) => JSON.parse(payload_json));
+		const outcome = yield* getSource(() => reader.restoreT3History(row.native_id, live, messages,
+			attachmentsDir, destination, request.id, canAssignProject));
+		return outcome.state;
+	}));
+
+	const restoreHistoryToT3 = (row, source, settings, request) => gen$1(function* () {
+		if (!source?.workspaceRoot) return "historyRestoreSourceChanged";
+		if (!canAssignProject()) return "historyRestorePaused";
+		const project = yield* projectForSource(source, null, true);
+		if (project === null || (row.project_id && row.project_id !== project.id)) return "historyRestoreProjectChanged";
+		const threadId = ThreadId.make(row.thread_id);
+		const result = yield* getSource(() => reader.read(source, false, undefined, true, null));
+		const messages = result.messages;
+		if (!messages.some((item) => item.role === "user")) return "historyRestoreSourceIncomplete";
+		const captures = [];
+		return yield* threadCommands.withLock(threadId, gen$1(function* () {
+			const live = (yield* historyPairs()).find((pair) => pair.thread_id === row.thread_id && pair.native_id === row.native_id);
+			if (!live || (live.project_id && live.project_id !== project.id)) return "historyRestoreProjectChanged";
+			if (live.t3_id && live.deleted_at === null) return "historyRestorePresent";
+			if (!live.t3_id && live.creation_kind === "transcript") return "historyRestoreConflict";
+			const current = live.t3_id
+				? yield* orchestrator.getThreadRecords(threadId, ["messages", "providerTurns", "turnItems", "providerThreads"])
+				: null;
+			if (current && !current.providerThreads.some((binding) =>
+				binding.id === current.thread.activeProviderThreadId &&
+				(binding.nativeThreadRef?.nativeId === source.id ||
+					(live.creation_kind === "transcript" && binding.driver !== "codex")))) return "historyRestoreConflict";
+
+			const additions = missingMessages(messages, current, toEpochMillis, config.enabledAt);
+			const index = current?.turnItems.reduce((max, item) => Math.max(max, item.ordinal), 0) ?? 0;
+			const olderPaths = additions.some((item) => item.pictures.length)
+				? yield* getSource(() => codexImageHistoryFiles(codexHome, new Set([source.id]))) : [];
+			const recoverImage = codexHistoryImageRecovery(config, source, messages, olderPaths);
+			for (const message of additions) {
+				message.attachments = [];
+				for (const part of message.pictures) {
+					const captureId = hashSyncKey(JSON.stringify(["historyRestore", request.id, message.key, part.index]));
+					const proof = codexInboundImageProof(message, part);
+					captures.push(captureId);
+					const capture = yield* getSource(() => captureCodexInboundImage(config, captureId, proof, part,
+						() => recoverImage(message, part, null), null, message.at));
+					if (!capture.bytes) return "historyRestoreSourceIncomplete";
+					const attachment = yield* getSource(() => allocateInboundAttachment(capture, threadId,
+						threadId + ":codex-sync:" + message.key, part.index));
+					if (!attachment) return "historyRestoreReadback";
+					message.attachments.push(attachment);
+				}
+			}
+			if (!canAssignProject()) return "historyRestorePaused";
+			const present = yield* getSource(() => reader.requireLocalThread(source.id));
+			if (present.path !== source.rollout) return "historyRestoreSourceChanged";
+			const at = yield* now;
+			const archivedAt = source.archived ? current?.thread.archivedAt ?? at : null;
+			const events = additions.flatMap((message, offset) => messageEvents({
+				threadId, index: index + offset, message, codexItemKey: message.key
+			}));
+			if (current) {
+				const thread = { ...current.thread, deletedAt: null, archivedAt };
+				yield* eventSink.write({ events: [{
+					id: EventId.make("codex-sync:history-restore:" + request.id), type: "thread.metadata-updated",
+					threadId, providerInstanceId: thread.providerInstanceId, occurredAt: at, payload: thread
+				}, ...events] });
+			} else {
+				const preferred = resolveProjectSettings(settings, project.id, project).settings.defaultRuntimeMode;
+				const ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;
+				const mode = ceiling !== undefined && isRuntimeModeAbove(preferred, ceiling) ? ceiling : preferred;
+				const { thread, providerThread } = makeCodexSyncThread(source, additions, project, mode,
+					providerInstanceId, idAllocator, threadId);
+				const restored = codexSyncCreatedEvents({ ...thread, archivedAt }, providerThread).map((event, offset) => ({
+					...event, id: EventId.make("codex-sync:history-restore:" + request.id + ":" + offset)
+				}));
+				const committed = yield* eventSink.write({ unlessNativeThreadOwned: providerThread, events: [...restored, ...events] });
+				if (!committed.length) return "historyRestoreConflict";
+			}
+			const restored = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+			return restored.thread.deletedAt === null && Boolean(restored.thread.archivedAt) === source.archived &&
+				additions.every((message) => restored.messages.some((item) =>
+					item.id === threadId + ":codex-sync:" + message.key && item.role === message.role &&
+					item.text === message.text && sameImageOrder(item.attachments, message.attachments)))
+				? "historyRestored" : "historyRestoreReadback";
+		})).pipe(ensuring(getSource(async () => {
+			for (const id of captures) await dropCodexImageCapture(config, id);
+		}).pipe(catchCause(() => succeed(undefined)))));
+	});
+
+	const auditHistory = (records, archiveStates, foreign, settings, requests) => gen$1(function* () {
+		const pairs = yield* historyPairs();
+		const prior = yield* openHistoryReviews();
+		const unresolved = new Set(pairs.filter((pair) => !records.has(pair.native_id) &&
+			!foreign.has(pair.native_id)).map((pair) => pair.native_id));
+		const missing = yield* getSource(async () => {
+			if (!unresolved.size) return new Set();
+			const files = await codexImageHistoryFiles(codexHome, unresolved, true);
+			const onDisk = new Set(files.map((path) => codexImageRolloutId(path.replace(/\.zst$/, ""))));
+			const absent = new Set();
+			for (const id of unresolved) {
+				if (!onDisk.has(id) && !await reader.hasNativeThread(id)) absent.add(id);
+			}
+			return absent;
+		});
+		const submitted = new Set(requests.map(({ itemId }) => itemId));
+		const underReview = new Set();
+		const nowMs = Date.now();
+		let matched = 0;
+		for (const pair of pairs) {
+			const hasT3 = Boolean(pair.t3_id && pair.deleted_at === null);
+			const source = records.get(pair.native_id);
+			if (hasT3 && source) matched += 1;
+			let kind;
+			if (hasT3 && missing.has(pair.native_id)) kind = "missingNative";
+			else if (!hasT3 && source && typeof archiveStates.get(pair.native_id) === "boolean") kind = "missingT3";
+			if (!kind) {
+				if (!source && !missing.has(pair.native_id)) {
+					for (const item of prior) {
+						if (item.thread_id === pair.thread_id && item.native_id === pair.native_id) underReview.add(item.id);
+					}
+				}
+				continue;
+			}
+			const title = pair.title ?? source?.name ?? null;
+			const id = yield* recordReview({ kind, threadId: pair.thread_id, nativeId: pair.native_id, title });
+			yield* sql`
+				UPDATE codex_sync_reviews SET state='open', result=NULL, request_id=NULL, created_at=${nowMs}, updated_at=${nowMs}
+				WHERE id=${id} AND state='closed'
+			`;
+			underReview.add(id);
+		}
+		for (const item of prior) {
+			if (!underReview.has(item.id) && !submitted.has(item.id)) {
+				// Keep the restore receipt so native turns from a rebuilt rollout are still excluded.
+				const result = item.result === "historyRestoreIndexing" || item.result === "historyRestoreReadback"
+					? item.result : "historyRestorePresent";
+				yield* reviewOutcome(item.id, result, item.request_id, true);
+			}
+		}
+
+		const open = new Map((yield* openHistoryReviews()).map((item) => [item.id, item]));
+		for (const request of requests) {
+			const item = open.get(request.itemId);
+			const pair = pairs.find((candidate) => candidate.thread_id === item?.thread_id && candidate.native_id === item?.native_id);
+			if (!item || !pair || request.evidence !== String(item.created_at)) {
+				yield* getSource(() => finishCodexReviewRequest(config, request.name));
+				continue;
+			}
+			const source = records.get(pair.native_id);
+			let result;
+			if ((request.configurationRevision ?? null) !== (config.configurationRevision ?? null)) {
+				result = "configurationChanged";
+			} else if (!canAssignProject()) {
+				result = "historyRestorePaused";
+			} else if (item.kind === "missingNative") {
+				yield* reviewOutcome(item.id, "historyRestoreIndexing", request.id, false);
+				result = yield* restoreHistoryToCodex(pair, request).pipe(catchCause(() => succeed("historyRestoreReadback")));
+			} else if (!source || typeof archiveStates.get(pair.native_id) !== "boolean") {
+				result = "historyRestoreSourceChanged";
+			} else {
+				result = yield* restoreHistoryToT3(pair, source, settings, request).pipe(catchCause(() => succeed("historyRestoreReadback")));
+			}
+			if (result === "historyRestoreIndexing" && nowMs - request.createdAt < 90000) continue;
+			if (result === "historyRestoreIndexing") result = "historyRestoreReadback";
+			const closed = result === "historyRestored" || result === "historyRestorePresent";
+			yield* reviewOutcome(item.id, result, request.id, closed);
+			yield* getSource(() => finishCodexReviewRequest(config, request.name));
+			if (result === "historyRestored") {
+				if (!(source && pair.t3_id && pair.deleted_at === null)) matched += 1;
+				yield* changed("history", item.kind === "missingNative" ? "toCodex" : "toT3", item.title, result);
+			}
+		}
+		return { matched, reviews: (yield* openHistoryReviews()).length };
+	});
+
 	const imageCounts = (records) => {
 		const open = [...imageTasks.values()].filter((task) =>
 			includesNewContent(task.at) && (task.state === "review" || task.state === "queued"));
@@ -2578,11 +2801,13 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		if (controls.waitingLoginStart) note("connection", "waitingLoginStart");
 		const requests = (yield* getSource(() => readCodexReviewRequests(config))).filter((request) =>
 			(imageRequest(request) && includesNewContent(imageTasks.get(request.itemId)?.at)) ||
-			projectRequest(request) || retryTranscriptRequest(request));
+			projectRequest(request) || retryTranscriptRequest(request) ||
+			(historyRequest(request) && request.codexHome === codexHome && request.providerInstanceId === providerInstanceId));
 		const currentControls = JSON.stringify(controls);
 		if (previousControls !== currentControls) orcaBotChecks.clear();
 		const inboundRequests = requests.filter((request) => imageRequest(request) &&
 			request.codexHome === codexHome && request.providerInstanceId === providerInstanceId);
+		const historyRequests = requests.filter(historyRequest);
 		change.rescan ||= requests.some((request) => !imageRequest(request) && request.codexHome === codexHome) ||
 			!connectionVerified || previousControls !== currentControls || codexDirectoryChanging(config);
 		previousControls = currentControls;
@@ -2598,6 +2823,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			[...records].filter(([, source]) => includesNewContent(source.modifiedAt)));
 		const candidates = allCandidates.filter((source) => contentRecords.has(source.id));
 		const newInventory = lastFullScanAt !== scanned;
+		const historyDue = newInventory || historyRequests.length > 0 || Date.now() >= nextHistoryAudit;
 		if (newInventory) for (const id of orcaBotChecks.keys()) {
 			if (!records.has(id)) orcaBotChecks.delete(id);
 		}
@@ -2640,7 +2866,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		// source moves, or if the previous pass left work for a retry.
 		if (revision !== null && previousQuietRevision === revision && !newInventory &&
 			candidates.length === 0 && unindexed === 0 && imageRechecks.length === 0 && preparedImagePlans.size === 0 &&
-			foreignRollouts.size === 0 && requests.length === 0 && botChecks.length === 0 && !projectsDue) {
+			foreignRollouts.size === 0 && requests.length === 0 && botChecks.length === 0 && !projectsDue && !historyDue) {
 			pending = { messages: 0, messageChats: 0, archives: 0, deletions: 0, projects: 0, assignments: 0,
 				transcripts: 0, transcriptMessages: 0, transcriptScreenshots: 0, inboundScreenshots: 0, inboundImageReviews: 0 };
 			imageCounts(contentRecords.keys());
@@ -2670,7 +2896,6 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		}
 		yield* registerPairs(archiveStates, records);
 		let pairs = yield* readPairs;
-		pairedChats = pairs.length;
 		codexConnectionScope = { providerInstanceId };
 		if (!controls.projectAdd) pendingProjectAlignments = 0;
 		if (projectsDue) {
@@ -2779,7 +3004,6 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		}
 		yield* registerPairs(archiveStates, records);
 		pairs = yield* readPairs;
-		pairedChats = pairs.length;
 		const assignmentRequests = requests.filter((request) => projectRequest(request) &&
 			request.codexHome === codexHome && request.providerInstanceId === providerInstanceId);
 		const assignmentStatus = yield* auditProjectAssignments(pairs, records, assignmentRequests, scanned)
@@ -2801,13 +3025,25 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			pending.transcriptScreenshots = transcriptStatus.some(({ screenshots }) => screenshots === null)
 				? null : transcriptStatus.reduce((total, entry) => total + entry.screenshots, 0);
 		}
-		reviewCount = assignmentStatus?.review ?? 0;
+		if (historyDue) {
+			nextHistoryAudit = Date.now() + 15000;
+			const history = yield* auditHistory(records, archiveStates, foreignRollouts, settings, historyRequests)
+				.pipe(catchCause(() => {
+					note("history", "historyAuditUnavailable");
+					return report("Could not verify the paired conversation histories").pipe(as(null));
+				}));
+			if (history) {
+				pairedChats = history.matched;
+				historyReviewCount = history.reviews;
+			}
+		}
+		reviewCount = (assignmentStatus?.review ?? 0) + historyReviewCount;
 		pending.projects = pendingProjectAlignments;
 		phase = controls.paused ? "paused"
 			: issues.size > 0 || Object.values(pending).some((count) => count === null || count > 0) ? "attention" : "ready";
 		const onlyImageReviews = issues.size === 1 && issues.has("messages:inboundImageReview") &&
 			Object.entries(pending).every(([key, amount]) => key === "inboundImageReviews" || amount === 0);
-		if ((phase === "ready" || onlyImageReviews) && reviewCount === 0) quietRevision = revision;
+		if ((phase === "ready" || onlyImageReviews) && (assignmentStatus?.review ?? 0) === 0) quietRevision = revision;
 	});
 
 	const standbyDecision = () => {
@@ -2866,7 +3102,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				version: 1, workerPID: process.pid, phase,
 				providerInstanceId, codexHome, actualHome, pairedChats, waitingDeletes: 0, pending,
 				configurationRevision: config.configurationRevision,
-				lastFullScanAt, lastChangeAt, lastChangeKind, reviewCount, assignmentAudit,
+				lastFullScanAt, lastChangeAt, lastChangeKind, reviewCount, historyReviewCount, assignmentAudit,
 				transcriptQueue, issues: [...issues.values()]
 			};
 			const key = JSON.stringify({ ...health, assignmentAudit: assignmentAudit && { ...assignmentAudit, checkedAt: undefined } });

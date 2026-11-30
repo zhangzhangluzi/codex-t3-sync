@@ -10,6 +10,7 @@ struct SyncOperationsView: View {
     @State private var category = "all"
     @State private var direction = "all"
     @State private var selectedImage: SyncInboundImageTask?
+    @State private var selectedHistory: SyncReview?
     @State private var submitting = Set<String>()
     @State private var requested = [String: String]()
     @State private var feedback: String?
@@ -80,6 +81,19 @@ struct SyncOperationsView: View {
         }
         .padding(22)
         .frame(width: 570)
+        .alert(item: $selectedHistory) { item in
+            Alert(
+                title: Text("回补到 \(item.historyDestination ?? "另一端")？"),
+                message: Text("沿用「\(item.title ?? "此会话")」的原配对，并按现存会话的归档状态恢复。"),
+                primaryButton: .default(Text("回补")) {
+                    if let details {
+                        let service = self.service
+                        submit(item.id) { try service.requestHistoryRestore(item, home: details.home, revision: details.revision) }
+                    }
+                },
+                secondaryButton: .cancel(Text("取消"))
+            )
+        }
         .task {
             var observedHealth: Int64?
             while !Task.isCancelled {
@@ -90,7 +104,10 @@ struct SyncOperationsView: View {
                 let awaitingImage = details?.inboundImages.contains { item in
                     requested[item.id].map { $0 != item.requestId } ?? false
                 } ?? false
-                if details == nil || heartbeat == nil || heartbeat != observedHealth || awaitingAssignment || awaitingImage {
+                let awaitingHistory = details?.reviews.contains { item in
+                    requested[item.id].map { $0 != item.requestId } ?? false
+                } ?? false
+                if details == nil || heartbeat == nil || heartbeat != observedHealth || awaitingAssignment || awaitingImage || awaitingHistory {
                     await refresh()
                     observedHealth = heartbeat
                 }
@@ -178,6 +195,16 @@ struct SyncOperationsView: View {
             Text(item.title ?? item.label).font(.headline).lineLimit(2)
             Text([item.direction, date(item.occurredAt), item.title == nil ? nil : item.label]
                 .compactMap { $0 }.joined(separator: " · ")).foregroundStyle(.secondary).font(.callout)
+            if let destination = item.historyDestination {
+                let awaiting = requested[item.id].map { $0 != item.requestId } ?? false
+                if awaiting || item.result == "historyRestoreIndexing" {
+                    Text("后台正在回补").font(.callout).foregroundStyle(.secondary)
+                } else if let result = item.resultLabel {
+                    Text(result).font(.callout).foregroundStyle(.secondary)
+                }
+                Button("补回到 \(destination)…") { selectedHistory = item }
+                    .disabled(submitting.contains(item.id) || awaiting || item.result == "historyRestoreIndexing")
+            }
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))

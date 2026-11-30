@@ -54,6 +54,7 @@ struct SyncIssue: Codable, Equatable, Identifiable, Sendable {
         case "providerUnavailable": "普通 Codex 连接未启用或不可用"
         case "nativeReadFailed": "暂时无法完成 Codex 会话检查"
         case "invalidSettings": "同步设置需要恢复，已暂停写入"
+        case "historyAuditUnavailable": "暂时无法核对两端的历史会话"
         case "inboundImagesPending": "等待补传 Codex 截图到 T3"
         case "inboundImageReview": "旧截图需处理"
         case "checkingInboundImages": "正在补查历史截图"
@@ -142,6 +143,7 @@ struct SyncHealth: Codable, Sendable {
     let lastCheckAt: Int64?
     let lastFullScanAt: Int64?
     let reviewCount: Int?
+    let historyReviewCount: Int?
     let assignmentAudit: SyncAssignmentAudit?
     let transcriptQueue: [SyncTranscriptQueueItem]?
     let lastChangeAt: Int64?
@@ -165,6 +167,7 @@ struct SyncHealth: Codable, Sendable {
         case "project": "项目变更"
         case "assignment": "项目归属"
         case "transcript": "T3 对话同步"
+        case "history": "历史会话回补"
         default: "同步变更"
         }
     }

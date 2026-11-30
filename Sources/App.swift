@@ -151,13 +151,15 @@ private final class SyncModel: ObservableObject {
                                 ? "请在系统设置的「登录项与扩展」中允许登录时打开。"
                                 : "登录启动设置已保存。"
                         }
-                        if let preferences {
-                            var notify = preferences.notifyOnFailure
-                            if notify, ((try? service.preferences().notifyOnFailure) ?? false) == false {
-                                notify = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
+                        if var preferences {
+                            let wantsNotification = preferences.notifyOnFailure
+                            if wantsNotification, ((try? service.preferences().notifyOnFailure) ?? false) == false {
+                                preferences.notifyOnFailure = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
                             }
-                            try service.savePreferences(syncAtLogin: preferences.syncAtLogin, notifyOnFailure: notify)
-                            result = preferences.notifyOnFailure && !notify ? "同步设置已保存。系统尚未授权同步提醒。" : "同步设置已保存。"
+                            try service.savePreferences(preferences)
+                            result = wantsNotification && !preferences.notifyOnFailure
+                                ? "同步设置已保存。系统尚未授权同步提醒。"
+                                : "同步设置已保存。"
                         }
                     }
                     return (try service.status(), result, false, nil)
@@ -234,6 +236,7 @@ private extension SyncStatus {
                 && left.pairedChats == right.pairedChats
                 && left.pending == right.pending && left.issues == right.issues && left.lastChangeKind == right.lastChangeKind
                 && left.reviewCount == right.reviewCount
+                && left.historyReviewCount == right.historyReviewCount
                 && timestamp(left.lastCheckAt) == timestamp(right.lastCheckAt)
                 && timestamp(left.lastChangeAt) == timestamp(right.lastChangeAt)
         default:
@@ -270,6 +273,7 @@ private struct SyncView: View {
         guard let health = status.health else { return "后台运行中 · 等待同步检查" }
         if health.issues.contains(where: { $0.code == "waitingLoginStart" }) { return "等待手动开始同步" }
         if health.phase == "paused" { return "同步已暂停" }
+        if health.phase == "ready", (health.historyReviewCount ?? 0) > 0 { return "会话待核对" }
         if health.onlyInboundImageReviews { return "同步正常 · 截图待核对" }
         if health.phase == "attention" {
             return health.issues.contains { !$0.isWaiting } ? "同步需要处理" : "等待同步"
@@ -713,6 +717,12 @@ private struct SettingsPanel: View {
         VStack(alignment: .leading, spacing: 16) {
             GroupBox("应用") {
                 VStack(alignment: .leading, spacing: 6) {
+                    Toggle("在程序坞显示", isOn: $preferences.showInDock)
+                    Toggle("在菜单栏显示", isOn: $preferences.showInMenuBar)
+                    if !preferences.showInDock && !preferences.showInMenuBar {
+                        Text("可从访达重新打开 Codex T3 Sync。")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                     Toggle("登录时打开同步面板", isOn: $opensAtLogin)
                     Toggle("登录后自动同步", isOn: $preferences.syncAtLogin)
                     Toggle("同步异常持续时提醒", isOn: $preferences.notifyOnFailure)
@@ -782,6 +792,8 @@ private struct SettingsPanel: View {
             }
             if let syncAtLogin = settings.syncAtLogin { preferences.syncAtLogin = syncAtLogin }
             if let notify = settings.notifyOnFailure { preferences.notifyOnFailure = notify }
+            if let showInDock = settings.showInDock { preferences.showInDock = showInDock }
+            if let showInMenuBar = settings.showInMenuBar { preferences.showInMenuBar = showInMenuBar }
             if let opens = settings.opensAtLogin { opensAtLogin = opens }
             importFeedback = settings.projectFolderHint.map { "项目文件夹原名为「\($0)」。选好本机目录后保存这些选项。" }
                 ?? "请核对上述同步方向，再保存设置。"
@@ -824,6 +836,7 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var menuChange: NSMenuItem?
     private var menuIssues: NSMenuItem?
     private var menuTimer: Timer?
+    private var preferenceObserver: AnyCancellable?
     private var failureKey: String?
     private var failureSince: Date?
     private let service = SyncService()
@@ -834,7 +847,20 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             object: PanelInstance.user)
         installMainMenu()
         installStatusItem()
+        applyVisibility((try? service.preferences()) ?? SyncPreferences())
+        preferenceObserver = model.$status
+            .compactMap { $0?.preferences }
+            .removeDuplicates()
+            .sink { [weak self] preferences in self?.applyVisibility(preferences) }
         showPanel()
+    }
+
+    private func applyVisibility(_ preferences: SyncPreferences) {
+        let policy: NSApplication.ActivationPolicy = preferences.showInDock ? .regular : .accessory
+        if NSApp.activationPolicy() != policy {
+            NSApp.setActivationPolicy(policy)
+        }
+        statusItem?.isVisible = preferences.showInMenuBar
     }
 
     @objc private func reopenPanel(_ notification: Notification) {
@@ -859,11 +885,9 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         guard let window = notification.object as? NSWindow, window === panel else { return }
         model.stopPolling()
         panel = nil
-        NSApp.setActivationPolicy(.accessory)
     }
 
     @objc private func showPanel() {
-        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         if panel == nil {
             let height = min(640, max(320, (NSScreen.main?.visibleFrame.height ?? 700) - 60))
             let contentSize = NSSize(width: 522, height: height)
@@ -941,10 +965,14 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let title: String
         if let health {
             let pending = health.pending?.total.map { "\($0) 项待同步" } ?? "数量待核对"
-            let state = health.observerExpired == true ? "监听检查超时" : health.handoff == true ? "等待后台交接" :
-                health.phase == "paused" ? "同步暂停" :
-                (health.phase == "ready" || health.onlyInboundImageReviews ? (health.standby == true ? "空闲待机" : "同步正常") :
-                    (exceptions.isEmpty ? "等待同步" : "同步需核对"))
+            let state: String
+            if health.observerExpired == true { state = "监听检查超时" }
+            else if health.handoff == true { state = "等待后台交接" }
+            else if health.phase == "paused" { state = "同步暂停" }
+            else if health.phase == "ready" || health.onlyInboundImageReviews {
+                if (health.historyReviewCount ?? 0) > 0 { state = "会话待核对" }
+                else { state = health.standby == true ? "空闲待机" : "同步正常" }
+            } else { state = exceptions.isEmpty ? "等待同步" : "同步需核对" }
             let imageLabel = images > 0 ? " · \(images) 张截图待核对" : ""
             title = "\(state) · \(health.observerExpired == true ? "最后确认 " : "")\(pending) · \(review) 项待核对\(imageLabel)"
         } else {

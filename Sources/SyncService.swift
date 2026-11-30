@@ -480,16 +480,16 @@ struct SyncService: Sendable {
         return try JSONDecoder().decode(SyncPreferences.self, from: data)
     }
 
-    func savePreferences(syncAtLogin: Bool, notifyOnFailure: Bool) throws {
+    func savePreferences(_ preferences: SyncPreferences) throws {
         try withServiceLock {
-            var current = try preferences()
-            if current.syncAtLogin && !syncAtLogin {
+            let current = try self.preferences()
+            var next = preferences
+            next.startedSession = current.startedSession
+            if current.syncAtLogin && !next.syncAtLogin {
                 // Changing the preference affects the next login. This session continues.
-                current.startedSession = syncLoginSession()
+                next.startedSession = syncLoginSession()
             }
-            current.syncAtLogin = syncAtLogin
-            current.notifyOnFailure = notifyOnFailure
-            try put(encode(current), at: preferencesFile)
+            try put(encode(next), at: preferencesFile)
         }
     }
 
@@ -532,7 +532,8 @@ struct SyncService: Sendable {
         let arguments = [config.codexHome, config.providerInstanceId]
         let reviews = try localRows(in: stateDB, sql: """
             SELECT id, kind, title, created_at, result, request_id FROM codex_sync_reviews
-            WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state = 'open' AND kind = 'directoryConflict' ORDER BY created_at, id
+            WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state = 'open'
+                AND kind IN ('directoryConflict', 'missingNative', 'missingT3') ORDER BY created_at, id
             """, arguments: arguments) {
                 SyncReview(id: sqliteString($0, 0) ?? "", kind: sqliteString($0, 1) ?? "",
                            title: sqliteString($0, 2), occurredAt: sqlite3_column_int64($0, 3),
@@ -592,6 +593,15 @@ struct SyncService: Sendable {
             throw SyncError("这条对话的同步状态已变化，请重新查看。")
         }
         return try enqueueReview(item.id, action: .retryTranscript, evidence: nil, home: home, revision: revision)
+    }
+
+    func requestHistoryRestore(_ item: SyncReview, home: String, revision: String?) throws -> String {
+        guard item.historyDestination != nil else { throw SyncError("这条会话无法回补。") }
+        let current = try operations()
+        guard current.home == home, current.revision == revision,
+              current.reviews.contains(where: { $0.id == item.id && $0.kind == item.kind && $0.occurredAt == item.occurredAt })
+        else { throw SyncError("这条会话的状态已变化，请刷新后再试。") }
+        return try enqueueReview(item.id, action: .restoreHistory, evidence: String(item.occurredAt), home: home, revision: revision)
     }
 
     func inboundImagePreview(_ item: SyncInboundImageTask) throws -> Data? {

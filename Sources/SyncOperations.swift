@@ -6,7 +6,20 @@ import SQLite3
 struct SyncPreferences: Codable, Equatable, Sendable {
     var syncAtLogin = true
     var notifyOnFailure = false
+    var showInDock = true
+    var showInMenuBar = true
     var startedSession: String?
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        syncAtLogin = try values.decodeIfPresent(Bool.self, forKey: .syncAtLogin) ?? true
+        notifyOnFailure = try values.decodeIfPresent(Bool.self, forKey: .notifyOnFailure) ?? false
+        showInDock = try values.decodeIfPresent(Bool.self, forKey: .showInDock) ?? true
+        showInMenuBar = try values.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? true
+        startedSession = try values.decodeIfPresent(String.self, forKey: .startedSession)
+    }
 }
 
 func syncLoginSession() -> String? {
@@ -41,12 +54,21 @@ struct SyncReview: Codable, Equatable, Identifiable, Sendable {
     let result: String?
     let requestId: String?
 
-    var direction: String { kind == "t3Deletion" || kind == "projectFolder" ? "T3 → Codex" : "Codex → T3" }
-    var isDeletion: Bool { kind == "t3Deletion" || kind == "missingNative" }
+    var direction: String {
+        kind == "missingNative" || kind == "t3Deletion" || kind == "projectFolder" ? "T3 → Codex" : "Codex → T3"
+    }
+    var historyDestination: String? {
+        switch kind {
+        case "missingNative": "Codex"
+        case "missingT3": "T3"
+        default: nil
+        }
+    }
     var label: String {
         switch kind {
         case "t3Deletion": "T3 有一条旧删除待核对"
-        case "missingNative": "Codex 中暂时查不到原会话"
+        case "missingNative": "Codex 找不到原会话"
+        case "missingT3": "T3 找不到原会话"
         case "deletionGap": "删除监听记录有断档"
         case "directoryConflict": "另一个目录已使用此会话 ID"
         case "archiveConflict": "两端归档状态不同，需核对后继续"
@@ -59,7 +81,7 @@ struct SyncReview: Codable, Equatable, Identifiable, Sendable {
 }
 
 enum SyncReviewAction: String, Codable, Sendable {
-    case checkProject, repairProject, keepProject, retryTranscript
+    case checkProject, repairProject, keepProject, retryTranscript, restoreHistory
     case recheckInboundImage, repairInboundImage
 
     var isInboundImage: Bool { self == .recheckInboundImage || self == .repairInboundImage }
@@ -127,6 +149,7 @@ struct SyncActivity: Codable, Equatable, Identifiable, Sendable {
         case "project": "项目变更"
         case "assignment": "项目归属"
         case "transcript": "T3 对话同步"
+        case "history": "历史会话回补"
         case "review": "核对处理"
         default: "同步变更"
         }
@@ -243,6 +266,16 @@ func sqliteString(_ statement: OpaquePointer, _ index: Int32) -> String? {
 private func syncResultLabel(_ code: String) -> String {
     switch code {
     case "applied": "已同步"
+    case "historyRestored": "会话已回补"
+    case "historyRestorePresent": "已找到对应会话"
+    case "historyRestoreIndexing": "正在回补并核对会话"
+    case "historyRestoreReadback": "回补后尚未能确认会话，请刷新核对"
+    case "historyRestoreSourceChanged": "现存会话已变化，请刷新后再试"
+    case "historyRestoreProjectChanged": "项目目录或配对已变化"
+    case "historyRestoreConflict": "会话 ID 或配对信息需要核对"
+    case "historyRestoreSourceIncomplete": "现存消息或附件不足以完整回补"
+    case "historyRestorePaused": "请恢复同步后再回补"
+    case "historyRestoreBusy": "会话仍在写入，稍后可以重试"
     case "sourceRestored": "已找到原会话"
     case "folderRestored": "项目文件夹已可访问"
     case "kept": "已保留现有副本"
@@ -279,6 +312,8 @@ struct SyncPortableSettings: Codable, Sendable {
     let projectFolderHint: String?
     let syncAtLogin: Bool?
     let notifyOnFailure: Bool?
+    let showInDock: Bool?
+    let showInMenuBar: Bool?
     let opensAtLogin: Bool?
 
     init(controls: SyncControls, preferences: SyncPreferences, opensAtLogin: Bool?) {
@@ -287,6 +322,8 @@ struct SyncPortableSettings: Codable, Sendable {
         projectFolderHint = controls.projectRoot.map { URL(fileURLWithPath: $0).lastPathComponent }
         syncAtLogin = preferences.syncAtLogin
         notifyOnFailure = preferences.notifyOnFailure
+        showInDock = preferences.showInDock
+        showInMenuBar = preferences.showInMenuBar
         self.opensAtLogin = opensAtLogin
     }
 }
