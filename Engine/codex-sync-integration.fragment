@@ -94,7 +94,7 @@ function makeCodexSyncThread(source, messages, project, runtimeMode, providerIns
 const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	const config = readCodexSyncConfig();
 	if (config === null) return;
-	const { orchestrator, projects, eventSink, idAllocator, runtimes, threadCommands, settingsService, offline = false } = deps;
+	const { projections, projects, eventSink, idAllocator, runtimes, threadCommands, settingsService, offline = false } = deps;
 	const { attachmentsDir, dbPath } = yield* ServerConfig;
 	const sql = yield* SqlClient;
 	const { importedThreadIdPrefix, providerInstanceId, codexHome } = config;
@@ -125,6 +125,9 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	// afterwards was brought back, so its T3 chat is restored instead of deleting it a second time.
 	if (!pairColumns.some(({ name }) => name === "deletion_synced_at")) {
 		yield* sql`ALTER TABLE codex_sync_thread_pairs ADD COLUMN deletion_synced_at INTEGER`;
+	}
+	if (!pairColumns.some(({ name }) => name === "codex_delete_intent")) {
+		yield* sql`ALTER TABLE codex_sync_thread_pairs ADD COLUMN codex_delete_intent TEXT`;
 	}
 	yield* sql`
 		CREATE TABLE IF NOT EXISTS codex_sync_thread_origins (
@@ -210,6 +213,9 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	let inboundFileRoutes = [];
 	let inboundFileChecks = new Map();
 	let inboundFileRechecks = new Set();
+	let attachmentRevision = null;
+	let lastCheckedAttachmentRevision = null;
+	let nextAttachmentAudit = 0;
 	let imageHistoryObserved = new Map();
 	let nextImageHistoryScan = 0;
 	let imageHistoryPaths = [];
@@ -285,7 +291,9 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	let reviewCount = 0;
 	let threadLockCount = 0;
 	let historyReviewCount = 0;
+	let waitingHistory = 0;
 	let nextHistoryAudit = 0;
+	let historyRevision;
 	let previousControls = null;
 	let previousIssueCodes = new Set();
 	let quietRevision = null;
@@ -951,7 +959,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 						AND pair.codex_home=${codexHome} AND pair.provider_instance_id=${providerInstanceId}
 				`)[0];
 				if (binding?.deleted_at) return "bindingChanged";
-				const current = binding ? yield* orchestrator.getThreadRecords(threadId, ["messages", "providerTurns", "runs", "turnItems"]) : undefined;
+				const current = binding ? yield* projections.getThreadRecords(threadId, ["messages", "providerTurns", "runs", "turnItems"]) : undefined;
 				if (current?.thread.deletedAt || (!current && (request.imageTarget || request.restoreImageMessage === true))) return "bindingChanged";
 				if (current?.runs.some((run) => codexSyncBusyStatuses.has(run.status))) return "imageThreadBusy";
 				const imports = (yield* sql`SELECT source_thread_id FROM codex_sync_transcript_imports
@@ -1154,7 +1162,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			if (row?.deleted_at) return true;
 			const previousSequence = row?.sequence ?? 0;
 			const current = owner || row
-				? yield* orchestrator.getThreadRecords(threadId, ["messages", "providerTurns", "runs", "turnItems"])
+				? yield* projections.getThreadRecords(threadId, ["messages", "providerTurns", "runs", "turnItems"])
 				: undefined;
 			if (current?.thread.deletedAt) return true;
 			if (current && kickoffKeys.size > 0) {
@@ -1513,7 +1521,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		for (const row of rows) {
 			const threadId = ThreadId.make(row.thread_id);
 			const migrated = yield* threadCommands.withLock(threadId, gen$1(function* () {
-				const current = yield* orchestrator.getThreadRecords(threadId, ["providerThreads", "providerSessions", "runs"]);
+				const current = yield* projections.getThreadRecords(threadId, ["providerThreads", "providerSessions", "runs"]);
 				if (current.thread.deletedAt !== null) return true;
 				if (current.runs.some((run) => codexSyncBusyStatuses.has(run.status)) ||
 					current.providerSessions.some((session) => session.providerInstanceId === previousProviderId &&
@@ -1583,7 +1591,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				}
 				const runtime = yield* runtimes.getByThreadId({ threadId });
 				if (isSome(runtime) && runtime.value.providerInstanceId === previousProviderId) {
-					const bound = yield* orchestrator.getThreadRecords(threadId, ["providerThreads"]);
+					const bound = yield* projections.getThreadRecords(threadId, ["providerThreads"]);
 					const native = bound.providerThreads.find((binding) => binding.id === bound.thread.activeProviderThreadId)?.nativeThreadRef;
 					yield* runtimes.upsert({
 						...runtime.value,
@@ -2057,7 +2065,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			`;
 			if (busy.length > 0) return "forceContinueBusy";
 			// Same selection as T3's retry handoff: failed runs on this binding whose prompt never reached Codex.
-			const records = yield* orchestrator.getThreadRecords(threadId, ["runs", "providerTurns", "turnItems", "contextHandoffs"]);
+			const records = yield* projections.getThreadRecords(threadId, ["runs", "providerTurns", "turnItems", "contextHandoffs"]);
 			const binding = live.binding_id;
 			const delivered = new Set(records.providerTurns.filter((turn) => turn.promptDropped !== true).map((turn) => turn.runAttemptId));
 			const dropped = new Set(records.providerTurns.filter((turn) => turn.promptDropped === true).map((turn) => turn.runAttemptId));
@@ -2223,7 +2231,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			(yield* providerHome(yield* settingsService.getSettings)) !== codexHome) {
 			return assignmentResult("review", "bindingChanged");
 		}
-		const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+		const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
 		if (runs.some((run) => codexSyncBusyStatuses.has(run.status))) {
 			return assignmentResult(repair ? "review" : "waiting", "projectChatBusy", repair);
 		}
@@ -2634,8 +2642,9 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		for (const id of expired) inboundChecks.delete(id);
 	}).pipe(catchCause(() => report("Could not discard stale Codex attachment caches")));
 
-	const auditInboundFiles = (revision) => gen$1(function* () {
-		if (revision === null || revision !== inboundFileRevision) {
+	const auditInboundFiles = (revision, force) => gen$1(function* () {
+		const changedRoutes = revision === null || revision !== inboundFileRevision;
+		if (changedRoutes) {
 			const rows = yield* sql`
 				SELECT a.id, thread.title, message.payload_json, checked.filename,
 					checked.stamp, checked.digest, checked.result,
@@ -2676,6 +2685,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		}
 		inboundFileRechecks = new Set();
 		if (controls.paused) return;
+		if (!force && !changedRoutes && attachmentRevision === lastCheckedAttachmentRevision && Date.now() < nextAttachmentAudit) return;
 		const stamps = yield* getSource(() => Promise.all(inboundFileRoutes.map(({ path }) => codexImageSourceStamp(path))));
 		for (const [index, route] of inboundFileRoutes.entries()) {
 			const task = imageTasks.get(route.id);
@@ -2709,11 +2719,14 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				restoreAllowed: false, historyRevision: 0 });
 			inboundFileRechecks.add(task.nativeId);
 		}
+		lastCheckedAttachmentRevision = attachmentRevision;
+		nextAttachmentAudit = Date.now() + 60000;
 	});
 
 	const historyRequest = (request) => request.action === "restoreHistory";
-	const historyPairs = () => sql`
-		SELECT pair.thread_id, pair.native_id, pair.creation_kind, pair.deletion_synced_at, thread.thread_id AS t3_id,
+	const historyPairs = (threadId = null) => sql`
+		SELECT pair.thread_id, pair.native_id, pair.creation_kind, pair.deletion_synced_at, pair.codex_delete_intent,
+			thread.thread_id AS t3_id,
 			thread.deleted_at, thread.title, thread.created_at, thread.archived_at, thread.project_id,
 			project.workspace_root, bound.workspace_root AS bound_root, bound.codex_project_id, bound.native_project_key
 		FROM codex_sync_thread_pairs pair
@@ -2721,8 +2734,60 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		LEFT JOIN projection_projects project ON project.project_id=thread.project_id AND project.deleted_at IS NULL
 		LEFT JOIN codex_sync_project_bindings bound ON bound.t3_project_id=project.project_id AND bound.codex_home=pair.codex_home
 		WHERE pair.codex_home=${codexHome} AND pair.provider_instance_id=${providerInstanceId}
-			AND pair.history_published=1
+			AND pair.history_published=1 AND (${threadId} IS NULL OR pair.thread_id=${threadId})
 	`;
+	const latestT3Deletion = (threadId) => sql`
+		SELECT sequence, command_id, json_extract(payload_json, '$.deletedAt') AS deleted_at
+		FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=${threadId}
+			AND application_event_version=2 AND event_type='thread.deleted' ORDER BY sequence DESC LIMIT 1
+	`;
+	const saveDeletionState = (pair, at, intent) => sql`
+		UPDATE codex_sync_thread_pairs SET deletion_synced_at=${at}, codex_delete_intent=${intent === null ? null : JSON.stringify(intent)}
+		WHERE thread_id=${pair.thread_id} AND native_id=${pair.native_id}
+			AND codex_home=${codexHome} AND provider_instance_id=${providerInstanceId}
+	`;
+	const deleteHistoryInCodex = (pair, source, intent) => threadCommands.withLock(ThreadId.make(pair.thread_id), gen$1(function* () {
+		const live = (yield* historyPairs(pair.thread_id))[0];
+		if (!live || live.native_id !== pair.native_id || live.deleted_at !== pair.deleted_at || !canAssignProject()) return "changed";
+		if (live.codex_delete_intent !== JSON.stringify(intent)) yield* saveDeletionState(pair, null, intent);
+		// Persist the generation and file identity before the cross-store call. If the file is
+		// replaced before acknowledgment, a later pass can preserve the restored conversation.
+		const result = yield* getSource(() => reader.deleteThread(source, config.deletedConversationsPath, intent, canAssignProject));
+		if (result === "deleted" || result === "missing") yield* saveDeletionState(pair, Date.now(), intent);
+		return result;
+	}));
+	const deleteHistoryInT3 = (pair) => {
+		const threadId = ThreadId.make(pair.thread_id);
+		return threadCommands.withDeletionLock(threadCommands.withLock(threadId, gen$1(function* () {
+			const live = (yield* historyPairs(threadId))[0];
+			if (!live || live.native_id !== pair.native_id || !live.t3_id || live.deleted_at !== null || !canAssignProject()) return "changed";
+			const projection = yield* projections.getThreadRecords(threadId, [
+				"runs", "attempts", "nodes", "runtimeRequests", "subagents", "providerSessions"
+			]);
+			if (projection.runs.some(({ status }) => codexSyncBusyStatuses.has(status))) return "busy";
+			if (yield* getSource(() => reader.hasNativeThread(pair.native_id))) return "changed";
+			const previous = (yield* latestT3Deletion(threadId))[0]?.sequence ?? 0;
+			const command = {
+				type: "thread.delete", threadId,
+				commandId: CommandId.make("codex-sync:delete:v2:" + hashSyncKey(JSON.stringify([threadId, pair.native_id, previous])))
+			};
+			const at = yield* now;
+			const plan = yield* planThreadDeletion({ command, projection, now: at, idAllocator,
+				attachmentIds: yield* projections.getThreadAttachmentIds(threadId) });
+			if (!canAssignProject()) return "changed";
+			const committed = yield* eventSink.commitCommand({
+				commandId: command.commandId, commandType: command.type, threadId, acceptedAt: at, events: plan.events,
+				// The offline worker leaves cleanup in T3's outbox. A restored attachment can be referenced
+				// again by the time the desktop processes it.
+				effects: plan.effects.map((effect) => effect.request.type === "attachment.cleanup"
+					? { ...effect, request: { ...effect.request, skipReferenced: true } } : effect),
+				cancelUnsettledEffects: { effectTypes: ["provider-runtime.continue", "thread-title.generate"], reason: "Thread deleted." }
+			});
+			const deleted = (yield* historyPairs(threadId))[0];
+			if (committed.receipt.status !== "accepted" || !deleted?.t3_id || deleted.deleted_at === null) return "unconfirmed";
+			return "deleted";
+		})));
+	};
 	const openHistoryReviews = () => sql`
 		SELECT id, kind, thread_id, native_id, title, created_at, result, request_id
 		FROM codex_sync_reviews WHERE codex_home=${codexHome} AND provider_instance_id=${providerInstanceId}
@@ -2736,7 +2801,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	`;
 
 	const restoreHistoryToCodex = (row, request) => threadCommands.withLock(ThreadId.make(row.thread_id), gen$1(function* () {
-		const live = (yield* historyPairs()).find((pair) => pair.thread_id === row.thread_id && pair.native_id === row.native_id);
+		const live = (yield* historyPairs(row.thread_id)).find((pair) => pair.native_id === row.native_id);
 		if (!live?.t3_id || live.deleted_at !== null) return "historyRestoreSourceChanged";
 		if (!canAssignProject()) return "historyRestorePaused";
 		if (!live.workspace_root) return "historyRestoreProjectChanged";
@@ -2768,12 +2833,18 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		if (!messages.some((item) => item.role === "user")) return "historyRestoreSourceIncomplete";
 		const captures = [];
 		return yield* threadCommands.withLock(threadId, gen$1(function* () {
-			const live = (yield* historyPairs()).find((pair) => pair.thread_id === row.thread_id && pair.native_id === row.native_id);
+			const live = (yield* historyPairs(row.thread_id)).find((pair) => pair.native_id === row.native_id);
 			if (!live || (live.project_id && live.project_id !== project.id)) return "historyRestoreProjectChanged";
 			if (live.t3_id && live.deleted_at === null) return "historyRestorePresent";
 			if (!live.t3_id && live.creation_kind === "transcript") return "historyRestoreConflict";
+			if (live.deleted_at !== null && (yield* sql`
+				SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id=${threadId}
+					AND ((status='running' AND effect_type IN ('attachment.cleanup','thread-content.purge'))
+						OR (status='pending' AND effect_type='attachment.cleanup' AND command_id NOT LIKE 'codex-sync:delete:v2:%'))
+				LIMIT 1
+			`).length > 0) return "historyRestoreWaitingCleanup";
 			const current = live.t3_id
-				? yield* orchestrator.getThreadRecords(threadId, ["messages", "providerTurns", "turnItems", "providerThreads"])
+				? yield* projections.getThreadRecords(threadId, ["messages", "providerTurns", "turnItems", "providerThreads"])
 				: null;
 			if (current && !current.providerThreads.some((binding) =>
 				binding.id === current.thread.activeProviderThreadId &&
@@ -2782,9 +2853,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 
 			const additions = missingMessages(messages, current, toEpochMillis, config.enabledAt);
 			const index = current?.turnItems.reduce((max, item) => Math.max(max, item.ordinal), 0) ?? 0;
-			const olderPaths = additions.some((item) => item.pictures.length)
-				? yield* getSource(() => codexImageHistoryFiles(codexHome, new Set([source.id]))) : [];
-			const recoverImage = codexHistoryImageRecovery(config, source, messages, olderPaths);
+			const recoverImage = codexHistoryImageRecovery(config, source, messages);
 			for (const message of additions) {
 				message.attachments = [];
 				for (const part of message.pictures) {
@@ -2807,9 +2876,10 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			const archivedAt = source.archived ? current?.thread.archivedAt ?? at : null;
 			const events = additions.flatMap((message, offset) => messageEvents({
 				threadId, index: index + offset, message, codexItemKey: message.key
-			}));
+			}).map((event, part) => ({ ...event,
+				id: EventId.make(`codex-sync:history-restore:${request.id}:message:${message.key}:${part}`) })));
 			if (current) {
-				const thread = { ...current.thread, deletedAt: null, archivedAt };
+				const thread = { ...current.thread, title: syncThreadTitle(source, messages), deletedAt: null, archivedAt, updatedAt: at };
 				yield* eventSink.write({ events: [{
 					id: EventId.make("codex-sync:history-restore:" + request.id), type: "thread.metadata-updated",
 					threadId, providerInstanceId: thread.providerInstanceId, occurredAt: at, payload: thread
@@ -2826,7 +2896,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				const committed = yield* eventSink.write({ unlessNativeThreadOwned: providerThread, events: [...restored, ...events] });
 				if (!committed.length) return "historyRestoreConflict";
 			}
-			const restored = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+			const restored = yield* projections.getThreadRecords(threadId, ["messages"]);
 			return restored.thread.deletedAt === null && Boolean(restored.thread.archivedAt) === source.archived &&
 				additions.every((message) => restored.messages.some((item) =>
 					item.id === threadId + ":codex-sync:" + message.key && item.role === message.role &&
@@ -2855,86 +2925,105 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		const submitted = new Set(requests.map(({ itemId }) => itemId));
 		const underReview = new Set();
 		const nowMs = Date.now();
+		const legacyBackups = yield* getSource(() => deletedConversationBackupTimes(config.deletedConversationsPath,
+			new Set(pairs.filter((pair) => pair.deleted_at != null && pair.deletion_synced_at === null &&
+				pair.codex_delete_intent === null).map(({ native_id }) => native_id))));
 		let matched = 0;
+		let waiting = 0;
 		// Deletions follow the other side without asking; while paused they wait. Only when Codex shows no
 		// conversations at all is it treated as a folder problem, and those stay under 待核对 instead of emptying T3.
 		const deleteToT3 = records.size > 0;
 		let codexDeletions = 0;
+		let t3Deletions = 0;
 		let restores = 0;
+		const priorByThread = new Map();
+		for (const item of prior) {
+			const items = priorByThread.get(item.thread_id) ?? [];
+			items.push(item);
+			priorByThread.set(item.thread_id, items);
+		}
+		const reviewsFor = (pair) => (priorByThread.get(pair.thread_id) ?? []).filter((item) => item.native_id === pair.native_id);
+		const keepReviews = (pair) => { for (const item of reviewsFor(pair)) underReview.add(item.id); };
+		const defer = (pair) => { waiting += 1; keepReviews(pair); };
 		const closeHistoryReviews = (pair, result) => gen$1(function* () {
-			for (const item of prior) {
-				if (item.thread_id === pair.thread_id && item.native_id === pair.native_id) {
-					yield* reviewOutcome(item.id, result, item.request_id, true);
-				}
-			}
+			for (const item of reviewsFor(pair)) yield* reviewOutcome(item.id, result, item.request_id, true);
 		});
-		const deletionSynced = (pair, at) => sql`
-			UPDATE codex_sync_thread_pairs SET deletion_synced_at = ${at}
-			WHERE thread_id = ${pair.thread_id} AND native_id = ${pair.native_id}
-				AND codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
-		`;
 		for (const pair of pairs) {
 			const hasT3 = Boolean(pair.t3_id && pair.deleted_at === null);
 			const source = records.get(pair.native_id);
 			if (hasT3 && source) {
 				matched += 1;
-				if (pair.deletion_synced_at !== null) yield* deletionSynced(pair, null);
+				if (pair.deletion_synced_at !== null || pair.codex_delete_intent !== null) yield* saveDeletionState(pair, null, null);
 			}
-			if (pair.t3_id && pair.deleted_at !== null && source && pair.deletion_synced_at !== null) {
-				// The Codex conversation is back after the deletion was synced: restore the T3 chat too.
-				// Paused, or Codex cannot be read yet: try again on a later pass.
-				if (controls.paused || restores >= 10) continue;
-				if (typeof archiveStates.get(pair.native_id) === "boolean") {
-					restores += 1;
-					const request = { id: hashSyncKey(JSON.stringify(["restoreDeleted", pair.thread_id, pair.native_id, pair.deletion_synced_at])) };
-					const result = yield* restoreHistoryToT3(pair, source, settings, request).pipe(catchCause(() => succeed(null)));
-					if (result === "historyRestored" || result === "historyRestorePresent") {
-						yield* deletionSynced(pair, null);
-						matched += 1;
-						if (result === "historyRestored") yield* changed("history", "toT3", source.name ?? pair.title, result);
-						continue;
-					}
-					// Only a restore that cannot work as things stand goes under 待核对.
-					if (result === null || result === "historyRestorePaused" || result === "historyRestoreReadback" ||
-						result === "historyRestoreSourceIncomplete") continue;
-				} else continue;
-			} else if (pair.t3_id && pair.deleted_at !== null && source) {
-				// Deleted in T3: delete the Codex conversation too, after keeping a backup copy for 30 days.
-				// Paused, over this pass's limit of 10, or a failed delete: try again on a later pass.
-				if (controls.paused || codexDeletions >= 10) continue;
-				codexDeletions += 1;
-				const deleted = yield* getSource(() => reader.deleteThread(pair.native_id, config.deletedConversationsPath)).pipe(
-					catchCause(() => {
-						note("delete", "codexDeleteRetry");
-						return report("Could not delete the Codex conversation of a deleted T3 chat").pipe(as(null));
-					}));
-				if (deleted !== null) {
-					yield* deletionSynced(pair, Date.now());
-					yield* closeHistoryReviews(pair, "deletedInCodex");
-					if (deleted) yield* changed("delete", "toCodex", source.name ?? pair.title);
-				}
+			if (reviewsFor(pair).some((item) => submitted.has(item.id))) {
+				keepReviews(pair);
 				continue;
 			}
-			// Deleted in Codex: delete the T3 chat too. Paused, a running chat or a failed delete: try again later.
+
+			let restoreResult;
+			if (pair.t3_id && pair.deleted_at !== null && (source || missing.has(pair.native_id))) {
+				const lastDeletion = (yield* latestT3Deletion(pair.thread_id))[0];
+				const event = lastDeletion?.deleted_at === pair.deleted_at ? lastDeletion : null;
+				const generation = event?.sequence ?? pair.deleted_at;
+				const stored = pair.codex_delete_intent === null ? null : JSON.parse(pair.codex_delete_intent);
+				const intent = stored?.generation === generation ? stored : null;
+				const deletedAt = Date.parse(pair.deleted_at);
+				const acknowledged = pair.deletion_synced_at !== null && pair.deletion_synced_at >= deletedAt &&
+					(stored === null || intent !== null);
+				const syncedToT3 = event?.command_id?.startsWith("codex-sync:delete:");
+				const legacyBackup = stored === null && (legacyBackups.get(pair.native_id) ?? -1) >= deletedAt;
+				if (!source) {
+					if (!controls.paused && !acknowledged && (intent || syncedToT3 || legacyBackup)) {
+						yield* saveDeletionState(pair, deletedAt, intent);
+					}
+					continue;
+				}
+				const replaced = intent !== null && (source.rollout !== intent.rollout || source.version !== intent.version);
+				if (acknowledged || syncedToT3 || legacyBackup || replaced) {
+					if (controls.paused || restores >= 10 || typeof archiveStates.get(pair.native_id) !== "boolean") {
+						defer(pair);
+						continue;
+					}
+					restores += 1;
+					const request = { id: hashSyncKey(JSON.stringify(["restoreDeleted", pair.thread_id, pair.native_id, generation])) };
+					restoreResult = yield* restoreHistoryToT3(pair, source, settings, request).pipe(
+						catchCause(() => report("Could not restore the T3 conversation from Codex").pipe(as("historyRestoreReadback"))));
+					if (restoreResult === "historyRestored" || restoreResult === "historyRestorePresent") {
+						yield* saveDeletionState(pair, null, null);
+						yield* closeHistoryReviews(pair, restoreResult);
+						matched += 1;
+						if (restoreResult === "historyRestored") yield* changed("history", "toT3", source.name ?? pair.title, restoreResult);
+						continue;
+					}
+					if (restoreResult === "historyRestoreWaitingCleanup" || restoreResult === "historyRestoreReadback") defer(pair);
+				} else {
+					if (controls.paused || codexDeletions >= 10) { defer(pair); continue; }
+					codexDeletions += 1;
+					const planned = intent ?? { generation, rollout: source.rollout, version: source.version, startedAt: nowMs };
+					const result = yield* deleteHistoryInCodex(pair, source, planned).pipe(catchCause(() =>
+						report("Could not delete the Codex conversation of a deleted T3 chat").pipe(as("unconfirmed"))));
+					if (result === "deleted" || result === "missing") {
+						yield* closeHistoryReviews(pair, "deletedInCodex");
+						if (result === "deleted") yield* changed("delete", "toCodex", source.name ?? pair.title);
+					} else {
+						defer(pair);
+						note("delete", "codexDeleteRetry");
+					}
+					continue;
+				}
+			}
+			// Commit the native T3 deletion for this lifecycle in either worker mode.
 			if (hasT3 && missing.has(pair.native_id) && deleteToT3) {
-				if (controls.paused) continue;
-				const busy = yield* sql`
-					SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ${pair.thread_id}
-						AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting') LIMIT 1
-				`;
-				if (busy.length > 0) continue;
-				const deleted = yield* orchestrator.dispatch({
-					type: "thread.delete",
-					commandId: CommandId.make("codex-sync:delete:" + hashSyncKey(JSON.stringify([pair.thread_id, pair.native_id]))),
-					threadId: ThreadId.make(pair.thread_id)
-				}, { cascadeSideChats: false }).pipe(as(true), catchCause(() => {
-					note("delete", "t3DeleteRetry");
-					return report("Could not delete the T3 chat of a deleted Codex conversation").pipe(as(false));
-				}));
-				if (deleted) {
-					yield* deletionSynced(pair, Date.now());
+				if (controls.paused || t3Deletions >= 10) { defer(pair); continue; }
+				t3Deletions += 1;
+				const result = yield* deleteHistoryInT3(pair).pipe(catchCause(() =>
+					report("Could not delete the T3 chat of a deleted Codex conversation").pipe(as("unconfirmed"))));
+				if (result === "deleted") {
 					yield* closeHistoryReviews(pair, "deletedInT3");
 					yield* changed("delete", "toT3", pair.title);
+				} else {
+					defer(pair);
+					note("delete", result === "busy" ? "historyDeleteBusy" : "t3DeleteRetry");
 				}
 				continue;
 			}
@@ -2942,19 +3031,19 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			if (hasT3 && missing.has(pair.native_id)) kind = "missingNative";
 			else if (!hasT3 && source && typeof archiveStates.get(pair.native_id) === "boolean") kind = "missingT3";
 			if (!kind) {
-				if (!source && !missing.has(pair.native_id)) {
-					for (const item of prior) {
-						if (item.thread_id === pair.thread_id && item.native_id === pair.native_id) underReview.add(item.id);
-					}
-				}
+				if (!source && !missing.has(pair.native_id)) keepReviews(pair);
 				continue;
 			}
-			const title = pair.title ?? source?.name ?? null;
+			const title = source?.name ?? pair.title ?? null;
 			const id = yield* recordReview({ kind, threadId: pair.thread_id, nativeId: pair.native_id, title });
 			yield* sql`
 				UPDATE codex_sync_reviews SET state='open', result=NULL, request_id=NULL, created_at=${nowMs}, updated_at=${nowMs}
 				WHERE id=${id} AND state='closed'
 			`;
+			const previous = reviewsFor(pair).find((item) => item.id === id);
+			if (restoreResult && !previous?.request_id && previous?.result !== restoreResult) {
+				yield* reviewOutcome(id, restoreResult, null, false);
+			}
 			underReview.add(id);
 		}
 		for (const item of prior) {
@@ -2993,12 +3082,13 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			const closed = result === "historyRestored" || result === "historyRestorePresent";
 			yield* reviewOutcome(item.id, result, request.id, closed);
 			yield* getSource(() => finishCodexReviewRequest(config, request.name));
+			if (closed && item.kind === "missingT3") yield* saveDeletionState(pair, null, null);
 			if (result === "historyRestored") {
 				if (!(source && pair.t3_id && pair.deleted_at === null)) matched += 1;
 				yield* changed("history", item.kind === "missingNative" ? "toCodex" : "toT3", item.title, result);
 			}
 		}
-		return { matched, reviews: (yield* openHistoryReviews()).length };
+		return { matched, reviews: (yield* openHistoryReviews()).length, waiting };
 	});
 
 	// Old terminal records are removed only after their T3 conversation was deleted 30 days ago.
@@ -3170,7 +3260,6 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			[...records].filter(([, source]) => includesNewContent(source.modifiedAt)));
 		const candidates = allCandidates.filter((source) => contentRecords.has(source.id));
 		const newInventory = lastFullScanAt !== scanned;
-		const historyDue = newInventory || historyRequests.length > 0 || Date.now() >= nextHistoryAudit;
 		if (newInventory) for (const id of orcaBotChecks.keys()) {
 			if (!records.has(id)) orcaBotChecks.delete(id);
 		}
@@ -3196,8 +3285,11 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			return;
 		}
 		const revision = database?.version() ?? null;
+		const historyDue = newInventory || historyRequests.length > 0 ||
+			(Date.now() >= nextHistoryAudit && (revision !== historyRevision || waitingHistory > 0 ||
+				(historyReviewCount > 0 && change.ids.size > 0)));
 		let checksFailed = false;
-		yield* auditInboundFiles(revision).pipe(catchCause(() => {
+		yield* auditInboundFiles(revision, inboundRequests.length > 0 || previousQuietRevision === null).pipe(catchCause(() => {
 			checksFailed = true;
 			inboundFileRevision = undefined;
 			note("messages", "operationFailed");
@@ -3227,7 +3319,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		// The metadata probe still runs on every tick. Reconcile again as soon as any
 		// source moves, or if the previous pass left work for a retry. A quiet tick still
 		// checks project folders on their own schedule. The history audit follows the next inventory.
-		let quiet = revision !== null && previousQuietRevision === revision && !newInventory &&
+		let quiet = revision !== null && previousQuietRevision === revision && !newInventory && !historyDue &&
 			candidates.length === 0 && unindexed === 0 && imageRechecks.length === 0 && preparedImagePlans.size === 0 &&
 			foreignRollouts.size === 0 && requests.length === 0 && botChecks.length === 0 && !checksFailed;
 		let projectsChecked = false;
@@ -3242,7 +3334,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		}
 		if (quiet) {
 			pending = { messages: 0, messageChats: 0, archives: 0, deletions: 0, projects: 0, assignments: 0,
-				transcripts: 0, transcriptMessages: 0, transcriptScreenshots: 0, inboundScreenshots: 0, inboundImageReviews: 0 };
+				transcripts: 0, transcriptMessages: 0, transcriptScreenshots: 0, inboundScreenshots: 0, inboundImageReviews: 0, history: 0 };
 			imageCounts(contentRecords.keys());
 			phase = pending.inboundImageReviews > 0 ? "attention" : "ready";
 			quietRevision = revision;
@@ -3275,7 +3367,6 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			note("messages", "operationFailed");
 			return report("Could not register the paired Codex conversations");
 		}));
-		let pairs = yield* readPairs;
 		codexConnectionScope = { providerInstanceId };
 		if (!controls.projectAdd) pendingProjectAlignments = 0;
 		if (projectsDue && !projectsChecked) {
@@ -3397,7 +3488,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			note("messages", "operationFailed");
 			return report("Could not register the paired Codex conversations");
 		}));
-		pairs = yield* readPairs;
+		const pairs = yield* readPairs;
 		const assignmentRequests = requests.filter((request) => projectRequest(request) &&
 			request.codexHome === codexHome && request.providerInstanceId === providerInstanceId);
 		const assignmentStatus = yield* auditProjectAssignments(pairs, records, assignmentRequests, scanned)
@@ -3420,7 +3511,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				? null : transcriptStatus.reduce((total, entry) => total + entry.screenshots, 0);
 		}
 		if (historyDue) {
-			nextHistoryAudit = Date.now() + 15000;
+			nextHistoryAudit = Date.now() + 5000;
 			const history = yield* auditHistory(records, archiveStates, foreignRollouts, settings, historyRequests)
 				.pipe(catchCause(() => {
 					note("history", "historyAuditUnavailable");
@@ -3429,7 +3520,13 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			if (history) {
 				pairedChats = history.matched;
 				historyReviewCount = history.reviews;
+				waitingHistory = history.waiting;
+				historyRevision = database?.version() ?? revision;
 			}
+		}
+		pending.history = waitingHistory;
+		if (waitingHistory > 0 && !controls.paused && ![...issues.values()].some(({ feature }) => feature === "delete")) {
+			note("history", "historyChangesPending", waitingHistory);
 		}
 		threadLockCount = yield* auditThreadLocks.pipe(catchCause(() =>
 			report("Could not check the paired chats that failed to continue").pipe(as(threadLockCount))));
@@ -3448,19 +3545,22 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		if (!connectionVerified || !actualHome || phase === "verifyingDirectory") return null;
 		if (phase === "ready" || phase === "paused") return { waiting: false };
 		const waitingFor = new Set([...issues.values()].map(({ code }) => code));
-		const passive = new Set(["transcriptWriterBusy", "transcriptWaitingScreenshot", "inboundImagesPending", "inboundImageReview", "waitingCodexIndex"]);
+		const passive = new Set(["transcriptWriterBusy", "transcriptWaitingScreenshot", "inboundImagesPending", "inboundImageReview", "waitingCodexIndex",
+			"historyChangesPending", "historyDeleteBusy"]);
 		if (waitingFor.size === 0 || [...waitingFor].some((code) => !passive.has(code))) return null;
 		if (pending.messages !== 0 || pending.projects !== 0 || pending.assignments !== 0 || pending.inboundScreenshots !== 0) return null;
 		if (pending.transcripts === null || (pending.transcripts > 0 && !waitingFor.has("transcriptWriterBusy") &&
 			!waitingFor.has("transcriptWaitingScreenshot"))) return null;
 		return { waiting: waitingFor.has("transcriptWriterBusy") ||
-			waitingFor.has("transcriptWaitingScreenshot") || waitingFor.has("inboundImagesPending") || waitingFor.has("waitingCodexIndex") };
+			waitingFor.has("transcriptWaitingScreenshot") || waitingFor.has("inboundImagesPending") || waitingFor.has("waitingCodexIndex") ||
+			waitingFor.has("historyChangesPending") || waitingFor.has("historyDeleteBusy") };
 	};
 	yield* forkScoped(gen$1(function* () {
 		while (true) {
 			if (standby !== null) {
 				const observation = yield* getSource(() => standby.begin(parkOffline)).pipe(catchCause(() => succeed(null)));
 				sourceGeneration = observation?.generation ?? null;
+				attachmentRevision = observation?.attachmentRevision ?? null;
 				if (observation !== null) setImageHistoryObservation(observation.imageHistory ?? []);
 				discoveredIds = observation === null ? [] : [...new Set(observation.discovered.flatMap((path) => {
 					const match = /-([a-f0-9]{8}-[a-f0-9-]{27})\.jsonl$/i.exec(path);
@@ -3478,7 +3578,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			issues.clear();
 			phase = "checking";
 			pending = { messages: null, messageChats: null, archives: 0, deletions: 0, projects: null, assignments: null,
-				transcripts: null, transcriptMessages: null, transcriptScreenshots: null, inboundScreenshots: null, inboundImageReviews: null };
+				transcripts: null, transcriptMessages: null, transcriptScreenshots: null, inboundScreenshots: null, inboundImageReviews: null, history: waitingHistory };
 			transcriptQueue = [];
 			yield* pass.pipe(catchCause(() => {
 				quietRevision = null;

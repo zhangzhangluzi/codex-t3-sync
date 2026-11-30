@@ -32,6 +32,7 @@ struct EngineManifest: Codable, Equatable {
     let supportsCustomProjectSync: Bool?
     let shareT3Client: Bool?
     let supervisedSync: Bool?
+    let managedLog: Bool?
     let verifiedControls: Bool?
     let files: [String: String]
     let nativeHelperSHA256: String?
@@ -1571,6 +1572,7 @@ struct SyncService: Sendable {
         let invocation = [validator, home.path, serviceLabel, String(port), payload.path]
         let environment = ["ELECTRON_RUN_AS_NODE": "1", "CODEX_T3_SYNC_CONFIG": configuration.path,
                            "CODEX_T3_SYNC_GUARD": String(decoding: try encode(invocation), as: UTF8.self)]
+        let output = engine.managedLog == true ? "/dev/null" : log.path
         if fs.fileExists(atPath: launchAgent.path) {
             let data = try Data(contentsOf: launchAgent)
             let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
@@ -1578,14 +1580,16 @@ struct SyncService: Sendable {
                 throw SyncError("此 Mac 的后台服务启动配置已改动。")
             }
             if plist?["ProgramArguments"] as? [String] == arguments,
-               plist?["EnvironmentVariables"] as? [String: String] == environment { return false }
+               plist?["EnvironmentVariables"] as? [String: String] == environment,
+               plist?["StandardErrorPath"] as? String == output,
+               plist?["StandardOutPath"] as? String == output { return false }
         }
         try fs.createDirectory(at: launchAgent.deletingLastPathComponent(), withIntermediateDirectories: true)
         let definition: [String: Any] = [
             "Label": serviceLabel, "ProgramArguments": arguments,
             "EnvironmentVariables": environment,
             "KeepAlive": ["SuccessfulExit": false], "RunAtLoad": true, "ThrottleInterval": 8,
-            "WorkingDirectory": home.path, "StandardErrorPath": log.path, "StandardOutPath": log.path
+            "WorkingDirectory": home.path, "StandardErrorPath": output, "StandardOutPath": output
         ]
         try put(PropertyListSerialization.data(fromPropertyList: definition, format: .xml, options: 0), at: launchAgent)
         return true

@@ -14,7 +14,7 @@ import tempfile
 
 root = Path(__file__).resolve().parent
 build = root / 'build'
-version = '1.9.5'
+version = '1.9.6'
 name = 'Codex T3 Sync'
 t3 = Path('/Applications/T3 Code (Beta).app/Contents')
 bundle_id = 'com.toptopi.codex-t3-sync.app'
@@ -96,6 +96,7 @@ with tempfile.TemporaryDirectory(prefix='assemble-', dir=build) as directory:
         'supportsCustomProjectSync': True,
         'shareT3Client': True,
         'supervisedSync': True,
+        'managedLog': True,
         'verifiedControls': True,
         'nativeHelperSHA256': sha256(helper),
         'files': {

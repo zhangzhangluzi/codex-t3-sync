@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmSync, watch, writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import {
   codexDirectoryMatches, codexImageRolloutId, readCodexSyncConfig, watchT3DatabaseWrites,
 } from './codex-sync-source.mjs';
@@ -95,6 +95,11 @@ export class StandbyMonitor {
   #known = new Set();
   #attachments = [];
   #inboundPaths = [];
+  #inboundAttachmentPaths = [];
+  #attachmentDirectory;
+  #attachmentRevision = 0;
+  #attachmentStamps = new Map();
+  #nextAttachmentProbe = 0;
   #imageHistoryIds = new Set();
   #imageHistory = [];
   #dayFolders = [];
@@ -153,13 +158,17 @@ export class StandbyMonitor {
     if (!folder) return;
     try {
       const listener = watch(folder, { recursive }, (_event, name) => {
-        if (name === null || accept(name)) this.#hint = true;
+        if (name === null || accept(name)) {
+          this.#hint = true;
+          if (key === 'attachments') this.#attachmentRevision += 1;
+        }
       });
       listener.on('error', () => {
         if (this.#events.get(key) !== listener) return;
         listener.close();
         this.#events.delete(key);
         this.#hint = true;
+        if (key === 'attachments') this.#attachmentRevision += 1;
       });
       this.#events.set(key, listener);
       this.#watched.set(key, folder);
@@ -179,6 +188,9 @@ export class StandbyMonitor {
     this.#known.clear();
     this.#attachments = [];
     this.#inboundPaths = [];
+    this.#inboundAttachmentPaths = [];
+    this.#attachmentStamps.clear();
+    this.#nextAttachmentProbe = 0;
     this.#imageHistoryIds.clear();
     this.#imageHistory = [];
     this.#dayFolders = [];
@@ -232,13 +244,39 @@ export class StandbyMonitor {
     return this.#discovered;
   }
 
+  #observeAttachments() {
+    const directory = stamp(this.attachmentsDir);
+    if (directory !== this.#attachmentDirectory) {
+      const identity = (value) => value?.split(':', 2).join(':');
+      if (identity(directory) !== identity(this.#attachmentDirectory)) {
+        this.#events.get('attachments')?.close();
+        this.#events.delete('attachments');
+      }
+      this.#attachmentDirectory = directory;
+      this.#attachmentRevision += 1;
+    }
+    this.#watch('attachments', this.attachmentsDir, (name) => imageName.test(name));
+    // File watches can miss in-place writes. Keep a low-frequency stat fallback even in standby.
+    if (this.#inboundAttachmentPaths.length > 0 && Date.now() >= this.#nextAttachmentProbe) {
+      const current = new Map();
+      for (const path of this.#inboundAttachmentPaths) {
+        let value;
+        try { value = stamp(path); } catch { value = 'unreadable'; }
+        current.set(path, value);
+        if (this.#attachmentStamps.has(path) && this.#attachmentStamps.get(path) !== value) this.#attachmentRevision += 1;
+      }
+      this.#attachmentStamps = current;
+      this.#nextAttachmentProbe = Date.now() + 60000;
+    }
+    return this.#attachmentRevision;
+  }
+
   #pathsSignature() {
     const config = this.#config;
     const root = config && codexDirectoryMatches(config) ? config.codexHome : null;
     this.#watch('codex', root, (name) =>
       name === 'sessions' || name === 'archived_sessions' || rolloutPath.test(name) ||
       /^thread-writer-locks(?:\/[^/]+\.lock)?$/.test(name), true);
-    this.#watch('attachments', this.attachmentsDir, (name) => imageName.test(name));
     this.#watch('support', this.support, (name) =>
       name === 'sync.json' || name === 'sync.json.directory-change' || name === 'application-preferences.json' || name === 'review-requests');
     this.#watch('controls', config ? dirname(config.controlsPath) : null,
@@ -261,7 +299,7 @@ export class StandbyMonitor {
       try { return [[id, path, stamp(path)]]; } catch { return [[id, path, 'unreadable']]; }
     });
     return [
-      root, this.t3Database.read(), stamp(join(this.userdata, 'settings.json')), stamp(this.attachmentsDir),
+      root, this.t3Database.read(), stamp(join(this.userdata, 'settings.json')), this.#observeAttachments(),
       config && stamp(config.controlsPath), config && stamp(config.controlsPath + '.verified'), config && stamp(config.preferencesPath),
       config && stamp(config.reviewRequestsPath), config && stamp(config.directoryChangePath),
       root && stamp(join(root, 'sessions')), root && stamp(join(root, 'archived_sessions')),
@@ -295,7 +333,7 @@ export class StandbyMonitor {
       switch (message.type) {
         case 'begin': {
           const generation = await this.#probe(message.force === true);
-          return { generation, discovered: this.#discovered, imageHistory: this.#imageHistory };
+          return { generation, attachmentRevision: this.#attachmentRevision, discovered: this.#discovered, imageHistory: this.#imageHistory };
         }
         case 'finish': {
           const { rollouts, inventoryPaths, inboundPaths, imageHistoryIds, attachments, generation, park } = message.result;
@@ -307,8 +345,18 @@ export class StandbyMonitor {
           }
           if (Array.isArray(inventoryPaths)) this.#known = new Set(validRollouts(inventoryPaths));
           if (Array.isArray(attachments)) this.#attachments = [...new Set(attachments.filter((name) => imageName.test(name)))].sort();
-          if (Array.isArray(inboundPaths)) this.#inboundPaths = [...new Set(inboundPaths.filter((path) =>
-            typeof path === 'string' && path.length < 4096 && isAbsolute(path)))].sort();
+          if (Array.isArray(inboundPaths)) {
+            const valid = [...new Set(inboundPaths.filter((path) =>
+              typeof path === 'string' && path.length < 4096 && isAbsolute(path)))].sort();
+            const prefix = this.attachmentsDir + sep;
+            this.#inboundPaths = valid.filter((path) => !path.startsWith(prefix));
+            const attachmentPaths = valid.filter((path) => path.startsWith(prefix));
+            if (attachmentPaths.length !== this.#inboundAttachmentPaths.length ||
+                attachmentPaths.some((path, index) => path !== this.#inboundAttachmentPaths[index])) {
+              this.#inboundAttachmentPaths = attachmentPaths;
+              this.#nextAttachmentProbe = 0;
+            }
+          }
           if (Array.isArray(imageHistoryIds)) {
             if (this.#imageHistoryIds.size === 0 && imageHistoryIds.length > 0) this.#nextTree = 0;
             this.#imageHistoryIds = new Set(imageHistoryIds.filter((id) =>

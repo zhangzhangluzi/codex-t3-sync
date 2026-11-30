@@ -1105,6 +1105,64 @@ export async function pruneDeletedConversationBackups(config) {
   }
 }
 
+export async function deletedConversationBackupTimes(folder, ids) {
+  if (ids.size === 0) return new Map();
+  const entries = await readdir(folder, { recursive: true, withFileTypes: true }).catch((error) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const times = new Map();
+  for (const entry of entries) {
+    const id = codexImageRolloutId(entry.name);
+    if (!entry.isFile() || !ids.has(id) || !/^\d{4}-\d{2}-\d{2}(?:\/|$)/.test(relative(folder, entry.parentPath))) continue;
+    const info = await lstat(join(entry.parentPath, entry.name)).catch((error) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (info?.isFile()) times.set(id, Math.max(times.get(id) ?? 0, info.ctimeMs));
+  }
+  return times;
+}
+
+async function deletionBackupDigest(path) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const hash = createHash('sha256');
+    for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
+    return hash.digest('hex');
+  } finally {
+    await file.close();
+  }
+}
+
+async function saveDeletionBackup(file, folder, key, unchanged) {
+  const directory = join(folder, key);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const destination = join(directory, basename(file));
+  const existing = await deletionBackupDigest(destination).catch((error) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (existing !== null) {
+    if (existing !== await deletionBackupDigest(file)) throw new Error('Existing Codex deletion backup does not match the rollout');
+    return unchanged();
+  }
+
+  const temporary = join(directory, '.backup-' + randomUUID());
+  try {
+    await copyFile(file, temporary, constants.COPYFILE_EXCL);
+    const written = await open(temporary, 'r+');
+    try { await written.sync(); } finally { await written.close(); }
+    if (!await unchanged()) return false;
+    await link(temporary, destination);
+    const directoryHandle = await open(directory, 'r');
+    try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
+    return true;
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
 export async function finishCodexReviewRequest(config, name) {
   if (!reviewRequestName.test(name)) return;
   await unlink(join(config.reviewRequestsPath, name)).catch((error) => {
@@ -1465,6 +1523,7 @@ export class CodexChangeMonitor {
   #wakeRequested = false;
   #notBefore = 0;
   #nextActivePoll = 0;
+  #archiveStamp;
 
   constructor(root) {
     this.root = root;
@@ -1483,8 +1542,18 @@ export class CodexChangeMonitor {
   take() {
     const now = Date.now();
     if (!this.#watcher && now >= this.#nextOpen) this.#open();
-    const rescan = this.#rescan || !this.#watcher;
     const pollActive = now >= this.#nextActivePoll;
+    if (pollActive) {
+      // Moving or restoring an archived rollout can be missed by the recursive watch.
+      let stamp;
+      try {
+        const info = statSync(join(this.root, 'archived_sessions'), { bigint: true });
+        stamp = `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}`;
+      } catch (error) { stamp = error.code ?? 'unreadable'; }
+      if (this.#archiveStamp !== stamp) this.#rescan = true;
+      this.#archiveStamp = stamp;
+    }
+    const rescan = this.#rescan || !this.#watcher;
     if (rescan || pollActive) this.#nextActivePoll = now + activeRolloutPollMs;
     const result = { rescan, ids: this.#changed, pollActive };
     this.#rescan = false;
@@ -2574,40 +2643,40 @@ export class CodexHistoryReader {
     return thread;
   }
 
-  // Deletes a Codex conversation after copying its rollout to a dated backup folder.
-  // Returns false when Codex no longer has it.
-  async deleteThread(nativeId, backupFolder) {
+  async deleteThread(source, backupFolder, intent, canApply) {
+    const nativeId = source.id;
     let thread;
     try {
       thread = await this.requireLocalThread(nativeId);
     } catch (error) {
-      if (!await this.hasNativeThread(nativeId)) return false;
+      if (!await this.hasNativeThread(nativeId) &&
+          (await codexImageHistoryFiles(this.config.codexHome, new Set([nativeId]), true)).length === 0) return 'missing';
       throw error;
     }
-    const folder = join(backupFolder, new Date().toISOString().slice(0, 10));
-    await mkdir(folder, { recursive: true, mode: 0o700 });
-    const name = basename(thread.path);
-    await copyFile(thread.path, join(folder, name), constants.COPYFILE_EXCL).catch(async (error) => {
-      if (error.code !== 'EEXIST') throw error;
-      // A retry after a failed delete finds its own copy. A conversation deleted again after it was
-      // restored has grown since, so its newer copy goes to a folder of its own.
-      const [kept, current] = await Promise.all([stat(join(folder, name)), stat(thread.path)]);
-      if (kept.size === current.size) return;
-      const again = join(folder, String(Date.now()));
-      await mkdir(again, { mode: 0o700 });
-      await copyFile(thread.path, join(again, name), constants.COPYFILE_EXCL);
-    });
+    const file = await this.localRollout(thread.path);
+    if (file !== intent.rollout) return 'changed';
+    const unchanged = async () => {
+      const info = await lstat(file).catch((error) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      });
+      return info?.isFile() && rolloutVersion(info, source.archived) === intent.version;
+    };
+    if (!canApply() || !await unchanged()) return 'changed';
+    const folder = join(backupFolder, new Date(intent.startedAt).toISOString().slice(0, 10));
+    const key = hashSyncKey(JSON.stringify([this.config.codexHome, nativeId, intent]));
+    if (!await saveDeletionBackup(file, folder, key, unchanged) || !canApply() || !await unchanged()) return 'changed';
     try {
       await this.#send('thread/delete', { threadId: nativeId });
     } catch (error) {
-      if (error.rpcMessage === 'no rollout found for thread id ' + nativeId) return false;
-      if (await this.hasNativeThread(nativeId)) throw error;
+      if (await this.hasNativeThread(nativeId) || await this.localRollout(file)) throw error;
     }
+    if (await this.hasNativeThread(nativeId) || await this.localRollout(file)) return 'changed';
     this.forgetObserved(nativeId);
     // The cached listing would still show it until the next full scan.
     this.#inventory?.records.delete(nativeId);
     this.#inventory?.present.delete(nativeId);
-    return true;
+    return 'deleted';
   }
 
   async hasNativeThread(nativeId) {

@@ -69,6 +69,7 @@ EXPECTED_BINDINGS = {
         'IdAllocatorV2': r'/IdAllocator/IdAllocatorV2"',
         'ProviderSessionRuntimeRepository': r'"t3/persistence/ProviderSessionRuntime/ProviderSessionRuntimeRepository"',
         'ThreadCommandExecutor': r'"t3/orchestration-v2/ThreadCommandExecutor"',
+        'planThreadDeletion': r'fn\("ThreadDeletion\.planThreadDeletion"\)',
         'ServerSettingsService': r'"t3/serverSettings/ServerSettingsService"',
         'OrchestratorCommandPreviouslyRejectedError': r'TaggedError\(\)\("OrchestratorCommandPreviouslyRejectedError"',
         'commandThreadId': r':commandThreadId\(command\)',
@@ -245,7 +246,7 @@ runtime_patch.prepend('import { join as syncJoinPath } from "node:path";\n' +
           'codexDesktopWorkspaceRoot, codexSyncNamedProjectRoot, newT3ProjectFolderIdentity, openNewCodexDesktopProject, '
           'codexDirectoryChanging, codexDirectoryMatches, '
           'readCodexDesktopProjectRoots, readCodexSyncControls, readCodexSyncLastChange, '
-          'readCodexReviewRequests, finishCodexReviewRequest, pruneDeletedConversationBackups, '
+          'readCodexReviewRequests, finishCodexReviewRequest, deletedConversationBackupTimes, pruneDeletedConversationBackups, '
           'codexProjectContainsDirectory, resolveProjectAssignmentTarget, setCodexThreadLookup, '
           'isOrcaBotWorkspace, readOrcaBotConversation, resemblesOrcaBotKickoff, '
           'readT3TranscriptReceipts, t3TranscriptNativeId, t3TranscriptScreenshots, t3TranscriptTotals, writeT3TranscriptRollout, '
@@ -279,8 +280,11 @@ runtime_patch.insert_before(scanner[0], (root / 'codex-sync-integration.fragment
 replace_once('\tconst ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;\n'
              '\treturn {\n\t\timportRecentAgentThreads:',
              '\tconst ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;\n'
-             '\tyield* startCodexHistorySync({ orchestrator, projects, eventSink, idAllocator, runtimes, threadCommands, settingsService });\n'
+             '\tconst projections = yield* ProjectionStoreV2;\n'
+             '\tyield* startCodexHistorySync({ projections, projects, eventSink, idAllocator, runtimes, threadCommands, settingsService });\n'
              '\treturn {\n\t\timportRecentAgentThreads:')
+replace_once('layerFromProviderInstanceRegistry, layer$86)));\nconst layerThreadManagementProvided',
+             'layerFromProviderInstanceRegistry, layer$86, layer$92)));\nconst layerThreadManagementProvided')
 replace_once('\t\tif (isSome(existingReceipt)) return yield* replayCommandReceipt(command, existingReceipt.value);\n'
              '\t\tif ((yield* DispatchModeLimit) !== void 0) {',
              '\t\tif (isSome(existingReceipt)) return yield* replayCommandReceipt(command, existingReceipt.value);\n'

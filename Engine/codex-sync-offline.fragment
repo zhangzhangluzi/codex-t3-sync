@@ -8,9 +8,8 @@ const runOfflineCodexSync = gen$1(function* () {
 	const runtimes = yield* ProviderSessionRuntimeRepository;
 	const threadCommands = yield* ThreadCommandExecutor;
 	const settingsService = yield* ServerSettingsService;
-	const orchestrator = { getThreadRecords: projections.getThreadRecords };
 	yield* startCodexHistorySync({
-		orchestrator, projects, eventSink, idAllocator, runtimes, threadCommands, settingsService, offline: true
+		projections, projects, eventSink, idAllocator, runtimes, threadCommands, settingsService, offline: true
 	});
 	yield* never;
 });

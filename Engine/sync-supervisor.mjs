@@ -1,11 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
-import { closeSync, ftruncateSync, openSync, readFileSync, readSync, rmSync, statSync, writeSync } from 'node:fs';
+import { readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { finished } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { StandbyMonitor, writeStateFile } from './sync-standby.mjs';
+import { createSyncLog } from './sync-log.mjs';
 
 const run = promisify(execFile);
 // launch-worker.mjs exits with EX_TEMPFAIL for a startup failure that is worth retrying.
@@ -40,6 +42,9 @@ const base = join(home, '.t3');
 const binary = join(support, 'runtime/apps/server/dist/bin.mjs');
 const preload = pathToFileURL(join(payload, 'launch-worker.mjs')).href;
 const startupFailure = join(support, 'worker-startup.json');
+const log = createSyncLog(join(support, 'server-startup.log'));
+const logStreams = new Set();
+log.write(`[${new Date().toISOString()}] 同步后台已启动。\n`);
 const monitor = new StandbyMonitor(base, support, process.env.CODEX_T3_SYNC_CONFIG);
 const idleBeforeStandbyMs = 30000;
 const handoffGraceMs = 10000;
@@ -61,35 +66,6 @@ let t3DesktopPID = null;
 let reaping;
 let unfinishedWorkUnreadableSince = null;
 const unreadableWorkLimitMs = 5 * 60 * 1000;
-// launchd appends the background's output to this log. Past 256 MB only its newest 32 MB are kept.
-const logFile = join(support, 'server-startup.log');
-const logLimitBytes = 256 * 1024 * 1024;
-const logKeptBytes = 32 * 1024 * 1024;
-let logCheckedAt = 0;
-
-function capLog() {
-  if (Date.now() - logCheckedAt < 60000) return;
-  logCheckedAt = Date.now();
-  let fd;
-  try {
-    const size = statSync(logFile).size;
-    if (size <= logLimitBytes) return;
-    fd = openSync(logFile, 'r+');
-    const tail = Buffer.alloc(logKeptBytes);
-    const read = readSync(fd, tail, 0, logKeptBytes, size - logKeptBytes);
-    // Start at a whole line. Writers use O_APPEND, so they continue after the kept part.
-    const kept = Buffer.concat([
-      Buffer.from(`[${new Date().toISOString()}] 日志超过 256 MB，已删除较早的内容。\n`),
-      tail.subarray(tail.subarray(0, read).indexOf(10) + 1, read),
-    ]);
-    ftruncateSync(fd, 0);
-    writeSync(fd, kept, 0, kept.length, 0);
-  } catch (error) {
-    if (error.code !== 'ENOENT') process.stderr.write('无法整理同步日志（' + (error.code ?? 'unknown') + '）。\n');
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-}
 
 function writeState(mode, workerPID, lastWorkerPID, handoff = false) {
   heartbeatWrittenAt = Date.now();
@@ -97,7 +73,7 @@ function writeState(mode, workerPID, lastWorkerPID, handoff = false) {
     writeStateFile(stateFile, JSON.stringify({ supervisorPID: process.pid, workerPID, mode, lastWorkerPID,
       observerCheckedAt, handoff }) + '\n');
   } catch (error) {
-    process.stderr.write('无法保存同步后台状态（' + (error.code ?? 'unknown') + '）。\n');
+    log.write('无法保存同步后台状态（' + (error.code ?? 'unknown') + '）。\n');
   }
 }
 
@@ -233,9 +209,15 @@ function start(mode, waking) {
   const serve = ['serve', '--base-dir', base, '--host', '127.0.0.1', '--port', port, '--no-browser', '--log-level', 'warn'];
   const offline = ['codex-sync-offline', '--base-dir', base, '--log-level', 'warn'];
   const child = spawn(process.execPath, ['--import', preload, binary, ...(mode === 'online' ? serve : offline)], {
-    stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     env: { ...process.env, CODEX_T3_SYNC_STANDBY: '1' },
   });
+  for (const stream of [child.stdout, child.stderr]) {
+    logStreams.add(stream);
+    stream.once('close', () => logStreams.delete(stream));
+    stream.on('error', (error) => log.write('无法读取同步进程日志（' + (error.code ?? 'unknown') + '）。\n'));
+    stream.pipe(log, { end: false });
+  }
   const startedAt = Date.now();
   const entry = { child, mode, startedAt, idleSince: waking?.idleSince ?? startedAt,
     lastChangeAt: waking?.lastChangeAt, stopping: false, park: null, input: launchInput() };
@@ -297,12 +279,12 @@ function start(mode, waking) {
     failures = Date.now() - entry.startedAt >= 30000 ? 0 : failures + 1;
     // A temporary startup failure, such as a busy instance lock, is retried more patiently.
     retryAt = Date.now() + Math.min(transient ? 60000 : 30000, 1000 * 2 ** failures);
-    process.stderr.write(`同步进程退出（${mode}，${reason}），后台将重试。\n`);
+    log.write(`同步进程退出（${mode}，${reason}），后台将重试。\n`);
   };
   // After a successful spawn, 'error' reports a failed signal or message, not an exit.
   child.on('error', (error) => {
     if (child.pid === undefined) ended(error.code ?? 'spawn');
-    else process.stderr.write('同步进程通信失败（' + (error.code ?? 'unknown') + '）。\n');
+    else log.write('同步进程通信失败（' + (error.code ?? 'unknown') + '）。\n');
   });
   child.once('exit', (code, signal) => ended(signal ?? code));
 }
@@ -316,7 +298,7 @@ function stop(park) {
   worker.child.kill('SIGTERM');
   entry.stopTimer = setTimeout(() => {
     if (worker !== entry || entry.child.exitCode !== null || entry.child.signalCode !== null) return;
-    process.stderr.write('旧同步进程交接超时，结束该进程后将核对写入记录。\n');
+    log.write('旧同步进程交接超时，结束该进程后将核对写入记录。\n');
     // No replacement starts until the old worker's processes have been signalled.
     reaping = killWorkerTree(entry).finally(() => { reaping = undefined; });
   }, handoffGraceMs).unref();
@@ -332,7 +314,6 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 let desired = 'offline';
 let wasOpen = false;
 while (!stopping || worker !== undefined || reaping !== undefined) {
-  capLog();
   if (!stopping) {
     try {
       const open = await t3IsOpen();
@@ -384,10 +365,15 @@ while (!stopping || worker !== undefined || reaping !== undefined) {
         }
       }
     } catch (error) {
-      process.stderr.write(`无法检查 T3 运行状态（${error.code ?? 'unknown'}）。\n`);
+      log.write(`无法检查 T3 运行状态（${error.code ?? 'unknown'}）。\n`);
     }
   }
   await delay(stopping ? 100 : 900);
 }
 await monitor.close().catch(() => {});
 rmSync(stateFile, { force: true });
+const drainingLogs = [...logStreams];
+await Promise.all(drainingLogs.map((stream) => finished(stream, { signal: AbortSignal.timeout(1000), cleanup: true }).catch(() => {})));
+for (const stream of drainingLogs) stream.destroy();
+log.end();
+await finished(log);

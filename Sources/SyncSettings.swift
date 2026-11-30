@@ -37,7 +37,7 @@ struct SyncIssue: Codable, Equatable, Identifiable, Sendable {
              "projectChatWaitingForRegistration", "projectChatBusy", "projectChatPaused", "projectChatAwaitingFirstMessage",
              "transcriptBusy", "transcriptPaused", "transcriptWriterBusy", "transcriptWaitingScreenshot",
              "transcriptChecking", "transcriptWaitingForCodexList", "transcriptChanged", "inboundImagesPending", "checkingInboundImages", "waitingCodexIndex",
-             "waitingMigration", "pausedPending", "waitingLoginStart":
+             "waitingMigration", "pausedPending", "waitingLoginStart", "historyChangesPending", "historyDeleteBusy":
             true
         default:
             false
@@ -55,6 +55,10 @@ struct SyncIssue: Codable, Equatable, Identifiable, Sendable {
         case "nativeReadFailed": "暂时无法完成 Codex 会话检查"
         case "invalidSettings": "同步设置需要恢复，已暂停写入"
         case "historyAuditUnavailable": "暂时无法核对两端的历史会话"
+        case "historyChangesPending": "等待处理会话删除或回补"
+        case "historyDeleteBusy": "等待 T3 结束当前回复后同步删除"
+        case "codexDeleteRetry": "Codex 会话删除尚未确认，等待重试"
+        case "t3DeleteRetry": "T3 会话删除尚未确认，等待重试"
         case "inboundImagesPending": "等待补传 Codex 截图到 T3"
         case "inboundImageReview": "旧截图需处理"
         case "checkingInboundImages": "正在补查历史截图"
@@ -122,10 +126,11 @@ struct SyncPending: Codable, Equatable, Sendable {
     let transcriptScreenshots: Int?
     let inboundScreenshots: Int?
     let inboundImageReviews: Int?
+    let history: Int?
 
     var total: Int? {
         guard let messages, let projects, let assignments else { return nil }
-        return messages + projects + assignments + (transcripts ?? 0) + (inboundScreenshots ?? 0)
+        return messages + projects + assignments + (transcripts ?? 0) + (inboundScreenshots ?? 0) + (history ?? 0)
     }
 }
 
