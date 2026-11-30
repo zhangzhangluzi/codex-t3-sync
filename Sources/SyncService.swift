@@ -551,7 +551,7 @@ struct SyncService: Sendable {
             let reviews = try localRows(database: database, sql: """
                 SELECT id, kind, title, created_at, result, request_id FROM codex_sync_reviews
                 WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state = 'open'
-                    AND kind IN ('directoryConflict', 'missingNative', 'missingT3') ORDER BY created_at, id
+                    AND kind IN ('directoryConflict', 'missingNative', 'missingT3', 'sessionSwitch') ORDER BY created_at, id
                 """, arguments: arguments) {
                     SyncReview(id: sqliteString($0, 0) ?? "", kind: sqliteString($0, 1) ?? "",
                                title: sqliteString($0, 2), occurredAt: sqlite3_column_int64($0, 3),
@@ -620,6 +620,16 @@ struct SyncService: Sendable {
               current.reviews.contains(where: { $0.id == item.id && $0.kind == item.kind && $0.occurredAt == item.occurredAt })
         else { throw SyncError("这条会话的状态已变化，请刷新后再试。") }
         return try enqueueReview(item.id, action: .restoreHistory, evidence: String(item.occurredAt), home: home, revision: revision)
+    }
+
+    /// Lets T3 continue a paired chat in a fresh Codex session; the engine moves the pairing on the next attempt.
+    func requestSessionSwitch(_ item: SyncReview, home: String, revision: String?) throws -> String {
+        guard item.isSessionSwitch else { throw SyncError("这条记录不能改用新会话。") }
+        let current = try operations()
+        guard current.home == home, current.revision == revision,
+              current.reviews.contains(where: { $0.id == item.id && $0.kind == item.kind && $0.occurredAt == item.occurredAt })
+        else { throw SyncError("这条对话的状态已变化，请刷新后再试。") }
+        return try enqueueReview(item.id, action: .allowNewSession, evidence: String(item.occurredAt), home: home, revision: revision)
     }
 
     func inboundImagePreview(_ item: SyncInboundImageTask) throws -> Data? {

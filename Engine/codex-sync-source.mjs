@@ -14,7 +14,7 @@ const nativeThreadIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 const reviewRequestName = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/;
 const reviewActions = new Set([
   'checkProject', 'repairProject', 'keepProject', 'retryTranscript',
-  'recheckInboundImage', 'repairInboundImage', 'restoreHistory',
+  'recheckInboundImage', 'repairInboundImage', 'restoreHistory', 'allowNewSession',
 ]);
 
 export async function readT3ArchiveBytes(file, count, offset) {

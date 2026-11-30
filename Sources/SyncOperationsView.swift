@@ -92,7 +92,17 @@ struct SyncOperationsView: View {
             submissions.removeAll()
         }
         .alert(item: $selectedHistory) { item in
-            Alert(
+            item.isSessionSwitch ? Alert(
+                title: Text("改用新的 Codex 会话？"),
+                message: Text("「\(item.title ?? "此对话")」会在 Codex 里另开一条新会话继续，T3 会把之前的内容整理后带过去。原 Codex 会话保留为历史，不再接收新消息。同步配对会改到新会话。"),
+                primaryButton: .default(Text("改用新会话")) {
+                    if let details {
+                        let service = self.service
+                        submit(item.id) { try service.requestSessionSwitch(item, home: details.home, revision: details.revision) }
+                    }
+                },
+                secondaryButton: .cancel(Text("取消"))
+            ) : Alert(
                 title: Text("回补到 \(item.historyDestination ?? "另一端")？"),
                 message: Text("沿用「\(item.title ?? "此会话")」的原配对，并按现存会话的归档状态恢复。"),
                 primaryButton: .default(Text("回补")) {
@@ -206,7 +216,21 @@ struct SyncOperationsView: View {
             Text(item.title ?? item.label).font(.headline).lineLimit(2)
             Text([item.direction, date(item.occurredAt), item.title == nil ? nil : item.label]
                 .compactMap { $0 }.joined(separator: " · ")).foregroundStyle(.secondary).font(.callout)
-            if let destination = item.historyDestination {
+            if item.isSessionSwitch {
+                let awaiting = requested[item.id].map { $0 != item.requestId } ?? false
+                if awaiting {
+                    Text("后台正在处理").font(.callout).foregroundStyle(.secondary)
+                } else if let result = item.resultLabel {
+                    Text(result).font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("原 Codex 会话剩余的上下文不够，T3 需要另开一条 Codex 会话才能继续这条对话。")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                if item.result != "sessionSwitchAllowed" {
+                    Button("改用新会话…") { selectedHistory = item }
+                        .disabled(submitting.contains(item.id) || awaiting)
+                }
+            } else if let destination = item.historyDestination {
                 let awaiting = requested[item.id].map { $0 != item.requestId } ?? false
                 if awaiting || item.result == "historyRestoreIndexing" {
                     Text("后台正在回补").font(.callout).foregroundStyle(.secondary)
