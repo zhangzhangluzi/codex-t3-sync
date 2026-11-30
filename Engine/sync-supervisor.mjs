@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { readFileSync, rmSync, statSync } from 'node:fs';
+import { closeSync, ftruncateSync, openSync, readFileSync, readSync, rmSync, statSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -48,6 +48,9 @@ let worker;
 let standby;
 let stopping = false;
 let failures = 0;
+// Temporary startup failures in a row. A cause that keeps returning is reported instead of retried forever.
+let transientFailures = 0;
+const transientFailureLimit = 10;
 let retryAt = 0;
 let passiveRetries = 0;
 let rejectedInput;
@@ -58,6 +61,35 @@ let t3DesktopPID = null;
 let reaping;
 let unfinishedWorkUnreadableSince = null;
 const unreadableWorkLimitMs = 5 * 60 * 1000;
+// launchd appends the background's output to this log. Past 256 MB only its newest 32 MB are kept.
+const logFile = join(support, 'server-startup.log');
+const logLimitBytes = 256 * 1024 * 1024;
+const logKeptBytes = 32 * 1024 * 1024;
+let logCheckedAt = 0;
+
+function capLog() {
+  if (Date.now() - logCheckedAt < 60000) return;
+  logCheckedAt = Date.now();
+  let fd;
+  try {
+    const size = statSync(logFile).size;
+    if (size <= logLimitBytes) return;
+    fd = openSync(logFile, 'r+');
+    const tail = Buffer.alloc(logKeptBytes);
+    const read = readSync(fd, tail, 0, logKeptBytes, size - logKeptBytes);
+    // Start at a whole line. Writers use O_APPEND, so they continue after the kept part.
+    const kept = Buffer.concat([
+      Buffer.from(`[${new Date().toISOString()}] 日志超过 256 MB，已删除较早的内容。\n`),
+      tail.subarray(tail.subarray(0, read).indexOf(10) + 1, read),
+    ]);
+    ftruncateSync(fd, 0);
+    writeSync(fd, kept, 0, kept.length, 0);
+  } catch (error) {
+    if (error.code !== 'ENOENT') process.stderr.write('无法整理同步日志（' + (error.code ?? 'unknown') + '）。\n');
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
 
 function writeState(mode, workerPID, lastWorkerPID, handoff = false) {
   heartbeatWrittenAt = Date.now();
@@ -251,6 +283,17 @@ function start(mode, waking) {
       retryAt = Infinity;
       return;
     }
+    transientFailures = transient ? transientFailures + 1 : 0;
+    if (transientFailures >= transientFailureLimit) {
+      transientFailures = 0;
+      try {
+        writeStateFile(startupFailure, JSON.stringify({ occurredAt: Date.now(), message: (failure?.message ??
+          '同步后台启动校验暂时未完成。') + '已连续重试 ' + transientFailureLimit + ' 次仍未成功，不再自动重试。可以点「更新同步组件」再试。' }) + '\n');
+      } catch {}
+      rejectedInput = entry.input;
+      retryAt = Infinity;
+      return;
+    }
     failures = Date.now() - entry.startedAt >= 30000 ? 0 : failures + 1;
     // A temporary startup failure, such as a busy instance lock, is retried more patiently.
     retryAt = Date.now() + Math.min(transient ? 60000 : 30000, 1000 * 2 ** failures);
@@ -289,16 +332,21 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 let desired = 'offline';
 let wasOpen = false;
 while (!stopping || worker !== undefined || reaping !== undefined) {
+  capLog();
   if (!stopping) {
     try {
       const open = await t3IsOpen();
-      const draining = worker?.mode === 'online' && !open && !wasOpen && hasUnfinishedT3Work();
+      const checkingWork = worker?.mode === 'online' && !open && !wasOpen;
+      // A read failure only counts toward the limit while T3 stays closed; an old one must not stop a later drain.
+      if (!checkingWork) unfinishedWorkUnreadableSince = null;
+      const draining = checkingWork && hasUnfinishedT3Work();
       const next = open || wasOpen || draining ? 'online' : 'offline';
       wasOpen = open;
       if (rejectedInput !== undefined && launchInput() !== rejectedInput) {
         rejectedInput = undefined;
         retryAt = 0;
         failures = 0;
+        transientFailures = 0;
         rmSync(startupFailure, { force: true });
       }
       if (next !== desired) {

@@ -121,6 +121,11 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	if (!pairColumns.some(({ name }) => name === "history_published")) {
 		yield* sql`ALTER TABLE codex_sync_thread_pairs ADD COLUMN history_published INTEGER NOT NULL DEFAULT 1`;
 	}
+	// When sync carried a deletion over to the other side. A Codex conversation that shows up again
+	// afterwards was brought back, so its T3 chat is restored instead of deleting it a second time.
+	if (!pairColumns.some(({ name }) => name === "deletion_synced_at")) {
+		yield* sql`ALTER TABLE codex_sync_thread_pairs ADD COLUMN deletion_synced_at INTEGER`;
+	}
 	yield* sql`
 		CREATE TABLE IF NOT EXISTS codex_sync_thread_origins (
 			thread_id TEXT PRIMARY KEY,
@@ -2708,7 +2713,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 
 	const historyRequest = (request) => request.action === "restoreHistory";
 	const historyPairs = () => sql`
-		SELECT pair.thread_id, pair.native_id, pair.creation_kind, thread.thread_id AS t3_id,
+		SELECT pair.thread_id, pair.native_id, pair.creation_kind, pair.deletion_synced_at, thread.thread_id AS t3_id,
 			thread.deleted_at, thread.title, thread.created_at, thread.archived_at, thread.project_id,
 			project.workspace_root, bound.workspace_root AS bound_root, bound.codex_project_id, bound.native_project_key
 		FROM codex_sync_thread_pairs pair
@@ -2855,6 +2860,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		// conversations at all is it treated as a folder problem, and those stay under 待核对 instead of emptying T3.
 		const deleteToT3 = records.size > 0;
 		let codexDeletions = 0;
+		let restores = 0;
 		const closeHistoryReviews = (pair, result) => gen$1(function* () {
 			for (const item of prior) {
 				if (item.thread_id === pair.thread_id && item.native_id === pair.native_id) {
@@ -2862,13 +2868,39 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				}
 			}
 		});
+		const deletionSynced = (pair, at) => sql`
+			UPDATE codex_sync_thread_pairs SET deletion_synced_at = ${at}
+			WHERE thread_id = ${pair.thread_id} AND native_id = ${pair.native_id}
+				AND codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
+		`;
 		for (const pair of pairs) {
 			const hasT3 = Boolean(pair.t3_id && pair.deleted_at === null);
 			const source = records.get(pair.native_id);
-			if (hasT3 && source) matched += 1;
-			// Deleted in T3: delete the Codex conversation too, after keeping a backup copy for 30 days.
-			// Paused, over this pass's limit of 10, or a failed delete: try again on a later pass.
-			if (pair.t3_id && pair.deleted_at !== null && source) {
+			if (hasT3 && source) {
+				matched += 1;
+				if (pair.deletion_synced_at !== null) yield* deletionSynced(pair, null);
+			}
+			if (pair.t3_id && pair.deleted_at !== null && source && pair.deletion_synced_at !== null) {
+				// The Codex conversation is back after the deletion was synced: restore the T3 chat too.
+				// Paused, or Codex cannot be read yet: try again on a later pass.
+				if (controls.paused || restores >= 10) continue;
+				if (typeof archiveStates.get(pair.native_id) === "boolean") {
+					restores += 1;
+					const request = { id: hashSyncKey(JSON.stringify(["restoreDeleted", pair.thread_id, pair.native_id, pair.deletion_synced_at])) };
+					const result = yield* restoreHistoryToT3(pair, source, settings, request).pipe(catchCause(() => succeed(null)));
+					if (result === "historyRestored" || result === "historyRestorePresent") {
+						yield* deletionSynced(pair, null);
+						matched += 1;
+						if (result === "historyRestored") yield* changed("history", "toT3", source.name ?? pair.title, result);
+						continue;
+					}
+					// Only a restore that cannot work as things stand goes under 待核对.
+					if (result === null || result === "historyRestorePaused" || result === "historyRestoreReadback" ||
+						result === "historyRestoreSourceIncomplete") continue;
+				} else continue;
+			} else if (pair.t3_id && pair.deleted_at !== null && source) {
+				// Deleted in T3: delete the Codex conversation too, after keeping a backup copy for 30 days.
+				// Paused, over this pass's limit of 10, or a failed delete: try again on a later pass.
 				if (controls.paused || codexDeletions >= 10) continue;
 				codexDeletions += 1;
 				const deleted = yield* getSource(() => reader.deleteThread(pair.native_id, config.deletedConversationsPath)).pipe(
@@ -2877,6 +2909,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 						return report("Could not delete the Codex conversation of a deleted T3 chat").pipe(as(null));
 					}));
 				if (deleted !== null) {
+					yield* deletionSynced(pair, Date.now());
 					yield* closeHistoryReviews(pair, "deletedInCodex");
 					if (deleted) yield* changed("delete", "toCodex", source.name ?? pair.title);
 				}
@@ -2899,6 +2932,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 					return report("Could not delete the T3 chat of a deleted Codex conversation").pipe(as(false));
 				}));
 				if (deleted) {
+					yield* deletionSynced(pair, Date.now());
 					yield* closeHistoryReviews(pair, "deletedInT3");
 					yield* changed("delete", "toT3", pair.title);
 				}

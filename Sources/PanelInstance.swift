@@ -44,21 +44,22 @@ enum PanelInstance {
     }
 
     /// Takes the panel lock, asking any older build to quit first so the newest build keeps running.
-    /// The older build quits through its normal path, which waits for an action in progress.
+    /// The older build quits through its normal path, which waits for an action in progress, so this
+    /// waits for as long as an older build is still running rather than giving up while it is quitting.
     /// Returns `nil` when a same or newer build holds the lock; that build should be reopened instead.
     @MainActor
-    static func takeOver(waitingUpTo limit: TimeInterval = 180) throws -> FileHandle? {
+    static func takeOver() throws -> FileHandle? {
         let older = olderPanels()
         older.forEach { _ = $0.terminate() }
         if let lock = try acquire() { return lock }
         // Only an older build is asked to step aside. Same or newer builds keep the lock, so two
         // builds launched together can never quit each other.
-        guard !older.isEmpty else { return nil }
-        let deadline = Date().addingTimeInterval(limit)
-        while Date() < deadline {
+        var quitting = older.map(\.processIdentifier)
+        while !quitting.isEmpty {
             Thread.sleep(forTimeInterval: 0.25)
             if let lock = try acquire() { return lock }
+            quitting = quitting.filter { Darwin.kill($0, 0) == 0 || errno == EPERM }
         }
-        return nil
+        return try acquire()
     }
 }

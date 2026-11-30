@@ -2586,8 +2586,16 @@ export class CodexHistoryReader {
     }
     const folder = join(backupFolder, new Date().toISOString().slice(0, 10));
     await mkdir(folder, { recursive: true, mode: 0o700 });
-    await copyFile(thread.path, join(folder, basename(thread.path)), constants.COPYFILE_EXCL).catch((error) => {
+    const name = basename(thread.path);
+    await copyFile(thread.path, join(folder, name), constants.COPYFILE_EXCL).catch(async (error) => {
       if (error.code !== 'EEXIST') throw error;
+      // A retry after a failed delete finds its own copy. A conversation deleted again after it was
+      // restored has grown since, so its newer copy goes to a folder of its own.
+      const [kept, current] = await Promise.all([stat(join(folder, name)), stat(thread.path)]);
+      if (kept.size === current.size) return;
+      const again = join(folder, String(Date.now()));
+      await mkdir(again, { mode: 0o700 });
+      await copyFile(thread.path, join(again, name), constants.COPYFILE_EXCL);
     });
     try {
       await this.#send('thread/delete', { threadId: nativeId });
@@ -2596,6 +2604,9 @@ export class CodexHistoryReader {
       if (await this.hasNativeThread(nativeId)) throw error;
     }
     this.forgetObserved(nativeId);
+    // The cached listing would still show it until the next full scan.
+    this.#inventory?.records.delete(nativeId);
+    this.#inventory?.present.delete(nativeId);
     return true;
   }
 
