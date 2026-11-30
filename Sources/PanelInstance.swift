@@ -27,22 +27,38 @@ enum PanelInstance {
             reopenNotification, object: user, userInfo: nil, deliverImmediately: true)
     }
 
+    /// Older builds this build should replace. Versions are read from each bundle on disk, so a copy that was
+    /// replaced in place reports the new version and is treated as the same build.
     @MainActor
-    static func activateOlderPanel() -> Bool {
-        guard let identifier = Bundle.main.bundleIdentifier else { return false }
+    static func olderPanels() -> [NSRunningApplication] {
+        guard let identifier = Bundle.main.bundleIdentifier else { return [] }
         let version = SyncService.version
-        let old = NSRunningApplication.runningApplications(withBundleIdentifier: identifier).first { app in
-            guard app.processIdentifier != getpid(),
+        return NSRunningApplication.runningApplications(withBundleIdentifier: identifier).filter { app in
+            guard app.processIdentifier != getpid(), !app.isTerminated,
                   let url = app.bundleURL,
                   let otherVersion = Bundle(url: url)?.infoDictionary?["CFBundleShortVersionString"] as? String else {
                 return false
             }
             return otherVersion.compare(version, options: .numeric) == .orderedAscending
         }
-        guard let old else { return false }
-        if let url = old.bundleURL {
-            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    /// Takes the panel lock, asking any older build to quit first so the newest build keeps running.
+    /// The older build quits through its normal path, which waits for an action in progress.
+    /// Returns `nil` when a same or newer build holds the lock; that build should be reopened instead.
+    @MainActor
+    static func takeOver(waitingUpTo limit: TimeInterval = 180) throws -> FileHandle? {
+        let older = olderPanels()
+        older.forEach { _ = $0.terminate() }
+        if let lock = try acquire() { return lock }
+        // Only an older build is asked to step aside. Same or newer builds keep the lock, so two
+        // builds launched together can never quit each other.
+        guard !older.isEmpty else { return nil }
+        let deadline = Date().addingTimeInterval(limit)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.25)
+            if let lock = try acquire() { return lock }
         }
-        return true
+        return nil
     }
 }

@@ -32,6 +32,8 @@ private final class SyncModel: ObservableObject {
     @Published private(set) var directoryMessage: String?
     @Published private(set) var directoryError = false
     @Published private(set) var loginItemStatus = SMAppService.mainApp.status
+    /// A login-item change asked for while another action runs; it is applied as soon as that action ends.
+    @Published private(set) var pendingOpensAtLogin: Bool?
     private let service = SyncService()
     private var statusPoll: Task<Void, Never>?
     private var lastProbe: ContinuousClock.Instant?
@@ -39,6 +41,12 @@ private final class SyncModel: ObservableObject {
     private var quitReply: (() -> Void)?
 
     var opensAtLogin: Bool { isLoginItemRegistered(loginItemStatus) }
+    var requestedOpensAtLogin: Bool { pendingOpensAtLogin ?? opensAtLogin }
+
+    func setOpensAtLogin(_ value: Bool) {
+        guard working else { return run(.save(controls: nil, opensAtLogin: value)) }
+        pendingOpensAtLogin = value == opensAtLogin ? nil : value
+    }
 
     func refreshLoginItemStatus() {
         let status = SMAppService.mainApp.status
@@ -67,7 +75,7 @@ private final class SyncModel: ObservableObject {
         lastProbe = now
         let service = self.service
         statusPoll = Task { [weak self] in
-            let next = await Task.detached(priority: .utility) { try? service.status() }.value
+            let next = await blocking(.utility) { try? service.status() }
             guard let self, !Task.isCancelled else { return }
             self.statusPoll = nil
             self.lastProbedHealth = next?.health
@@ -96,80 +104,13 @@ private final class SyncModel: ObservableObject {
             hasError = false
         }
         Task {
-            let service = self.service
-            let (status, message, failed, test) = await Task.detached(priority: .userInitiated) { () -> (SyncStatus?, String?, Bool, DirectoryTest?) in
-                do {
-                    var result: String?
-                    switch action {
-                    case .refresh: break
-                    case .verify:
-                        try service.verifyEngine()
-                        result = "同步组件校验通过。"
-                    case .restart:
-                        try service.restart()
-                        result = "后台服务已就绪。"
-                    case .repair:
-                        try service.repair()
-                        result = "同步组件已就绪。"
-                    case .removeBackground:
-                        try service.removeBackground()
-                        let item = SMAppService.mainApp
-                        if isLoginItemRegistered(item.status) { try await item.unregister() }
-                        result = "同步后台与登录项已移除。"
-                    case .startSyncForLogin:
-                        try service.startSyncForLogin()
-                        result = "本次登录的同步已开启。"
-                    case .restoreControls:
-                        result = try service.restoreControls()
-                            ? "已恢复上次校验通过的设置。"
-                            : "已保存暂停的同步设置。请在同步设置中确认后继续。"
-                    case .testDirectory(let draft):
-                        let test = try service.testDirectory(draft)
-                        return (try? service.status(), nil, false, test)
-                    case .applyDirectory(let test):
-                        return (try service.applyDirectory(test), "目录配置已应用。", false, nil)
-                    case .recoverDirectory(let choice):
-                        try service.recoverDirectory(choice: choice)
-                        result = "已恢复上次目录配置。"
-                    case .save(let controls, let opensAtLogin, let preferences):
-                        if let controls {
-                            try service.saveControls(controls)
-                            result = "同步设置已保存。"
-                        }
-                        if let opensAtLogin {
-                            let loginItem = SMAppService.mainApp
-                            if opensAtLogin != isLoginItemRegistered(loginItem.status) {
-                                do {
-                                    if opensAtLogin { try loginItem.register() }
-                                    else { try await loginItem.unregister() }
-                                } catch {
-                                    let saved = controls == nil ? "" : "同步设置已保存。"
-                                    throw SyncError(saved + "登录启动设置保存失败。\(error.localizedDescription)")
-                                }
-                            }
-                            result = loginItem.status == .requiresApproval
-                                ? "请在系统设置的「登录项与扩展」中允许登录时打开。"
-                                : "登录启动设置已保存。"
-                        }
-                        if var preferences {
-                            let wantsNotification = preferences.notifyOnFailure
-                            if wantsNotification, ((try? service.preferences().notifyOnFailure) ?? false) == false {
-                                preferences.notifyOnFailure = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
-                            }
-                            try service.savePreferences(preferences)
-                            result = wantsNotification && !preferences.notifyOnFailure
-                                ? "同步设置已保存。系统尚未授权同步提醒。"
-                                : "同步设置已保存。"
-                        }
-                    }
-                    return (try service.status(), result, false, nil)
-                } catch {
-                    return (try? service.status(), error.localizedDescription, true, nil)
-                }
-            }.value
-            self.status = status
+            let (status, message, failed, test) = await Self.perform(action, service: service)
+            // Keep the last readable status so open sheets never lose their content.
+            if let status {
+                self.status = status
+                self.lastProbedHealth = status.health
+            }
             self.lastProbe = ContinuousClock.now
-            self.lastProbedHealth = status?.health
             self.refreshLoginItemStatus()
             if action.editsDirectory {
                 self.directoryTest = test
@@ -180,8 +121,91 @@ private final class SyncModel: ObservableObject {
                 self.hasError = failed
             }
             self.working = false
+            if let pending = self.pendingOpensAtLogin {
+                self.pendingOpensAtLogin = nil
+                if pending != self.opensAtLogin {
+                    // A queued quit waits for this follow-up as well.
+                    return self.run(.save(controls: nil, opensAtLogin: pending))
+                }
+            }
             self.quitReply?()
             self.quitReply = nil
+        }
+    }
+
+    /// Blocking SyncService calls run on GCD threads through `blocking`; only the login-item and
+    /// notification APIs are awaited here directly.
+    private nonisolated static func perform(_ action: Action, service: SyncService) async
+        -> (SyncStatus?, String?, Bool, DirectoryTest?) {
+        do {
+            var result: String?
+            switch action {
+            case .refresh: break
+            case .verify:
+                try await blocking { try service.verifyEngine() }
+                result = "同步组件校验通过。"
+            case .restart:
+                try await blocking { try service.restart() }
+                result = "后台服务已就绪。"
+            case .repair:
+                try await blocking { try service.repair() }
+                result = "同步组件已就绪。"
+            case .removeBackground:
+                try await blocking { try service.removeBackground() }
+                let item = SMAppService.mainApp
+                if isLoginItemRegistered(item.status) { try await item.unregister() }
+                result = "同步后台与登录项已移除。"
+            case .startSyncForLogin:
+                try await blocking { try service.startSyncForLogin() }
+                result = "本次登录的同步已开启。"
+            case .restoreControls:
+                result = try await blocking { try service.restoreControls() }
+                    ? "已恢复上次校验通过的设置。"
+                    : "已保存暂停的同步设置。请在同步设置中确认后继续。"
+            case .testDirectory(let draft):
+                let test = try await blocking { try service.testDirectory(draft) }
+                return (await blocking { try? service.status() }, nil, false, test)
+            case .applyDirectory(let test):
+                return (try await blocking { try service.applyDirectory(test) }, "目录配置已应用。", false, nil)
+            case .recoverDirectory(let choice):
+                try await blocking { try service.recoverDirectory(choice: choice) }
+                result = "已恢复上次目录配置。"
+            case .save(let controls, let opensAtLogin, let preferences):
+                if let controls {
+                    try await blocking { try service.saveControls(controls) }
+                    result = "同步设置已保存。"
+                }
+                if let opensAtLogin {
+                    let loginItem = SMAppService.mainApp
+                    if opensAtLogin != isLoginItemRegistered(loginItem.status) {
+                        do {
+                            if opensAtLogin { try loginItem.register() }
+                            else { try await loginItem.unregister() }
+                        } catch {
+                            let saved = controls == nil ? "" : "同步设置已保存。"
+                            throw SyncError(saved + "登录启动设置保存失败。\(error.localizedDescription)")
+                        }
+                    }
+                    result = loginItem.status == .requiresApproval
+                        ? "请在系统设置的「登录项与扩展」中允许登录时打开。"
+                        : "登录启动设置已保存。"
+                }
+                if var preferences {
+                    let wantsNotification = preferences.notifyOnFailure
+                    let alreadyOn = await blocking { (try? service.preferences().notifyOnFailure) ?? false }
+                    if wantsNotification, !alreadyOn {
+                        preferences.notifyOnFailure = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
+                    }
+                    let next = preferences
+                    try await blocking { try service.savePreferences(next) }
+                    result = wantsNotification && !preferences.notifyOnFailure
+                        ? "同步设置已保存。系统尚未授权同步提醒。"
+                        : "同步设置已保存。"
+                }
+            }
+            return (try await blocking { try service.status() }, result, false, nil)
+        } catch {
+            return (await blocking { try? service.status() }, error.localizedDescription, true, nil)
         }
     }
 
@@ -203,13 +227,17 @@ private final class SyncModel: ObservableObject {
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "Codex T3 Sync 设置.json"
         guard panel.runModal() == .OK, let file = panel.url else { return }
-        do {
-            try service.exportSettings(to: file, opensAtLogin: opensAtLogin)
-            message = "同步设置已导出。"
-            hasError = false
-        } catch {
-            message = error.localizedDescription
-            hasError = true
+        let service = self.service
+        let opensAtLogin = self.opensAtLogin
+        Task {
+            do {
+                try await blocking { try service.exportSettings(to: file, opensAtLogin: opensAtLogin) }
+                message = "同步设置已导出。"
+                hasError = false
+            } catch {
+                message = error.localizedDescription
+                hasError = true
+            }
         }
     }
 }
@@ -263,7 +291,7 @@ private struct SyncView: View {
         if !status.configured { return "请配置 Codex 会话目录" }
         if needsControlRecovery { return "同步设置需要恢复" }
         if status.runtimeUpdateAvailable && status.canInstallRuntime { return "同步组件可以更新" }
-        if status.startupFailure != nil { return "后台启动校验未通过" }
+        if let failure = status.startupFailure { return failure.isRetrying ? "后台正在重试启动" : "后台启动校验未通过" }
         if !status.t3Compatible { return "T3 版本不匹配" }
         if !status.enginePresent { return "同步组件缺失" }
         if status.observerExpired { return "监听检查超时" }
@@ -406,7 +434,8 @@ private struct SyncView: View {
                 Text("本版同步组件适配 T3 Code \(status.expectedT3Build)。").font(.callout).foregroundStyle(.secondary)
             }
             if let failure = status?.startupFailure {
-                Text(failure.message).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                Text(failure.isRetrying ? "后台正在自动重试：\(failure.message)" : failure.message).font(.callout)
+                    .foregroundStyle(failure.isRetrying ? Color.secondary : Color.red).textSelection(.enabled)
             }
             if let message = model.message {
                 Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -532,6 +561,7 @@ private struct SyncView: View {
 private struct SyncSettingsSheet: View {
     enum Page: Hashable { case directory, options }
 
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject var model: SyncModel
     @State private var page: Page = .directory
 
@@ -557,6 +587,20 @@ private struct SyncSettingsSheet: View {
                     }
                 }
             }
+            .frame(width: 570)
+        } else {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(model.working ? "正在读取同步状态" : "暂时无法读取同步状态").font(.headline)
+                if let message = model.message {
+                    Text(message).font(.callout).foregroundStyle(model.hasError ? Color.red : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                HStack {
+                    Spacer()
+                    Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                }
+            }
+            .padding(22)
             .frame(width: 570)
         }
     }
@@ -837,17 +881,28 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var menuIssues: NSMenuItem?
     private var menuTimer: Timer?
     private var menuRefreshing = false
+    /// Last values read by the background refresh; menu and notification code never reads files on the main thread.
+    private var menuPreferences: SyncPreferences?
     private var preferenceObserver: AnyCancellable?
     private var failureKey: String?
     private var failureSince: Date?
     private let service = SyncService()
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    /// Called before the single-instance lock is taken, so a second launch during startup still reaches this panel.
+    func listenForReopen() {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(reopenPanel(_:)), name: PanelInstance.reopenNotification,
             object: PanelInstance.user)
+    }
+
+    func stopListening() {
+        DistributedNotificationCenter.default().removeObserver(self)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
         installStatusItem()
+        // One small file read at launch decides the Dock policy before the first window appears.
         applyVisibility((try? service.preferences()) ?? SyncPreferences())
         preferenceObserver = model.$status
             .compactMap { $0?.preferences }
@@ -935,7 +990,9 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         menu.addItem(withTitle: "退出 \(name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
         item.menu = menu
         statusItem = item
-        refreshMenuStatus(service.menuHealth())
+        menuStatus?.title = "正在读取后台状态"
+        setStatusIcon(attention: false, title: name)
+        refreshMenuInBackground()
         let timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshMenuInBackground() }
         }
@@ -949,11 +1006,12 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         menuRefreshing = true
         let service = self.service
         Task {
-            let (health, failure) = await Task.detached(priority: .utility) {
+            let (health, failure, preferences) = await blocking(.utility) {
                 let health = service.menuHealth()
-                return (health, health == nil ? service.startupFailureSnapshot() : nil)
-            }.value
+                return (health, health == nil ? service.startupFailureSnapshot() : nil, try? service.preferences())
+            }
             menuRefreshing = false
+            if let preferences { menuPreferences = preferences }
             refreshMenuStatus(health, failure: failure)
             if let panel, panel.isVisible, !panel.isMiniaturized {
                 model.pollStatus(health: health, force: false)
@@ -962,14 +1020,21 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        refreshMenuStatus(service.menuHealth())
+        // Titles show the last timer reading; a fresh one lands while the menu stays open.
+        refreshMenuInBackground()
         model.refreshLoginItemStatus()
-        loginItem?.state = model.opensAtLogin ? .on : .off
+        loginItem?.state = model.requestedOpensAtLogin ? .on : .off
         loginApprovalItem?.isHidden = model.loginItemStatus != .requiresApproval
     }
 
-    private func refreshMenuStatus(_ health: SyncHealth?) {
-        refreshMenuStatus(health, failure: health == nil ? service.startupFailureSnapshot() : nil)
+    private func setStatusIcon(attention: Bool, title: String) {
+        let symbol = NSImage(systemSymbolName: attention ? "exclamationmark.circle" : "arrow.triangle.2.circlepath",
+                             accessibilityDescription: title)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .medium))
+        symbol?.isTemplate = true
+        statusItem?.button?.image = symbol
+        statusItem?.button?.toolTip = title
+        statusItem?.button?.setAccessibilityLabel(title)
     }
 
     private func refreshMenuStatus(_ health: SyncHealth?, failure: WorkerStartupFailure?) {
@@ -991,7 +1056,7 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             let imageLabel = images > 0 ? " · \(images) 张截图待核对" : ""
             title = "\(state) · \(health.observerExpired == true ? "最后确认 " : "")\(pending) · \(review) 项待核对\(imageLabel)"
         } else {
-            title = failure == nil ? "后台未就绪" : "后台启动校验未通过"
+            title = failure == nil ? "后台未就绪" : failure?.isRetrying == true ? "后台正在重试启动" : "后台启动校验未通过"
         }
         menuStatus?.title = title
         menuCheck?.title = "最近检查 " + (timestamp(health?.lastCheckAt) ?? "暂无")
@@ -999,16 +1064,8 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let issueSummary = failure?.message ?? (health?.observerExpired == true ? "待机监听超过 30 秒未响应" : health?.issues.first?.label)
         menuIssues?.title = issueSummary ?? ""
         menuIssues?.isHidden = issueSummary == nil
-        if statusItem?.button?.toolTip != title {
-            let symbol = NSImage(systemSymbolName: attention ? "exclamationmark.circle" : "arrow.triangle.2.circlepath",
-                                 accessibilityDescription: title)?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .medium))
-            symbol?.isTemplate = true
-            statusItem?.button?.image = symbol
-            statusItem?.button?.toolTip = title
-            statusItem?.button?.setAccessibilityLabel(title)
-        }
-        let key = failure?.message ?? (health?.observerExpired == true ? "observerExpired" : nil) ?? (exceptions.isEmpty ? nil :
+        if statusItem?.button?.toolTip != title { setStatusIcon(attention: attention, title: title) }
+        let key = (failure?.isRetrying == true ? nil : failure?.message) ?? (health?.observerExpired == true ? "observerExpired" : nil) ?? (exceptions.isEmpty ? nil :
             (health?.codexHome ?? "") + exceptions.map(\.id).sorted().joined(separator: ","))
         maybeNotify(key)
     }
@@ -1026,7 +1083,7 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }
         guard let failureSince, Date().timeIntervalSince(failureSince) >= 12,
               defaults.string(forKey: notified) != key,
-              (try? service.preferences().notifyOnFailure) == true else { return }
+              (menuPreferences ?? model.status?.preferences)?.notifyOnFailure == true else { return }
         defaults.set(key, forKey: notified)
         let body = UNMutableNotificationContent()
         body.title = "Codex T3 Sync 需要处理"
@@ -1037,7 +1094,8 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     @objc private func toggleLoginItem() {
         model.refreshLoginItemStatus()
-        model.run(.save(controls: nil, opensAtLogin: !model.opensAtLogin))
+        // While another action runs the change is queued instead of dropped.
+        model.setOpensAtLogin(!model.requestedOpensAtLogin)
     }
 
     @objc private func openLoginItemSettings() {
@@ -1100,13 +1158,14 @@ enum Entry {
                 try service.verifyEngine(at: URL(fileURLWithPath: arguments[1], isDirectory: true))
                 print("同步组件校验通过")
             default:
-                guard let lock = try PanelInstance.acquire() else {
+                let app = NSApplication.shared
+                let delegate = WindowDelegate()
+                delegate.listenForReopen()
+                guard let lock = try PanelInstance.takeOver() else {
+                    delegate.stopListening()
                     PanelInstance.reopenExisting()
                     return
                 }
-                guard !PanelInstance.activateOlderPanel() else { return }
-                let app = NSApplication.shared
-                let delegate = WindowDelegate()
                 app.delegate = delegate
                 withExtendedLifetime((delegate, lock)) { app.run() }
             }

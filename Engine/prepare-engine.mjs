@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { copyFile, mkdir, open, readFile, readdir, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, open, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { readT3ArchiveBytes, readT3ArchiveHeader } from './codex-sync-source.mjs';
 
 // Electron's file system wrapper would otherwise treat app.asar as a directory.
@@ -20,11 +22,53 @@ async function digest(path) {
   return hash.digest('hex');
 }
 
-if ((await readdir(destination)).length !== 0) throw new Error('同步组件暂存目录需要为空。');
-if (await digest(archive) !== manifest.archiveSHA256) throw new Error('T3 应用构建与同步组件不匹配。');
+async function digestHandle(file) {
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  for (let position = 0;;) {
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, position);
+    if (bytesRead === 0) return hash.digest('hex');
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+}
 
+const run = promisify(execFile);
+let t3Team;
+
+async function signingTeam(path) {
+  const { stderr } = await run('/usr/bin/codesign', ['-dv', path], { timeout: 15000 });
+  return /^TeamIdentifier=([A-Z0-9]{10})$/m.exec(stderr)?.[1] ?? null;
+}
+
+// T3 signs its native modules after packing, so their bytes no longer match the
+// archive hash. Such a file must carry a valid signature from T3's own team.
+async function verifySignedNativeFile(path) {
+  const handle = await open(path, 'r');
+  let magic;
+  try {
+    const { bytesRead, buffer } = await handle.read(Buffer.alloc(4), 0, 4, 0);
+    magic = bytesRead === 4 ? buffer.readUInt32BE(0) : 0;
+  } finally {
+    await handle.close();
+  }
+  if (![0xcffaedfe, 0xcafebabe].includes(magic)) return false;
+  try {
+    t3Team ??= await signingTeam(t3);
+    await run('/usr/bin/codesign', ['--verify', '--strict', path], { timeout: 15000 });
+    return t3Team !== null && await signingTeam(path) === t3Team;
+  } catch {
+    return false;
+  }
+}
+
+if ((await readdir(destination)).length !== 0) throw new Error('同步组件暂存目录需要为空。');
+
+// Hash and extract through one handle, so a T3 update that replaces app.asar
+// during preparation cannot mix the verified archive with a different one.
 const fd = await open(archive, 'r');
 try {
+  if (await digestHandle(fd) !== manifest.archiveSHA256) throw new Error('T3 应用构建与同步组件不匹配。');
   const { size, bodyOffset, files: entries } = await readT3ArchiveHeader(fd);
   async function extract(entry, segments) {
     if (manifest.shareT3Client && segments.join('/') === 'apps/server/dist/client') return;
@@ -39,7 +83,14 @@ try {
     } else {
       await mkdir(dirname(output), { recursive: true });
       if (entry.unpacked) {
+        // Files outside app.asar are checked against the integrity hash in its verified header.
+        const expected = entry.integrity;
+        if (expected?.algorithm !== 'SHA256' || typeof expected.hash !== 'string') throw new Error('T3 应用包含未识别的组件。');
         await copyFile(join(archive + '.unpacked', ...segments), output);
+        const copied = await stat(output);
+        if ((copied.size !== entry.size || await digest(output) !== expected.hash) && !await verifySignedNativeFile(output)) {
+          throw new Error('T3 应用文件校验失败。');
+        }
         return;
       }
       const offset = Number(entry.offset);

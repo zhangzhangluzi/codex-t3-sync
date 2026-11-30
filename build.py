@@ -14,7 +14,7 @@ import tempfile
 
 root = Path(__file__).resolve().parent
 build = root / 'build'
-version = '1.8.4'
+version = '1.9.0'
 name = 'Codex T3 Sync'
 t3 = Path('/Applications/T3 Code (Beta).app/Contents')
 bundle_id = 'com.toptopi.codex-t3-sync.app'
@@ -66,6 +66,13 @@ with tempfile.TemporaryDirectory(prefix='assemble-', dir=build) as directory:
     run('/usr/bin/xcrun', 'swift', root / 'Tools/DrawIcon.swift', icon)
     run('/usr/bin/iconutil', '-c', 'icns', icon, '-o', resources / 'Sync.icns')
 
+    # Patch and hash one private copy of the T3 archive, so an update of the
+    # installed app during the build cannot pair new hashes with old patches.
+    snapshot = staging / 't3-snapshot' / t3.parent.name / 'Contents'
+    (snapshot / 'Resources').mkdir(parents=True)
+    shutil.copyfile(t3 / 'Info.plist', snapshot / 'Info.plist')
+    shutil.copyfile(t3 / 'Resources/app.asar', snapshot / 'Resources/app.asar')
+
     # Generate and hash the same patched modules that the installer will prepare.
     preview = staging / 'validate-engine'
     dist = preview / 'runtime/apps/server/dist'
@@ -73,12 +80,19 @@ with tempfile.TemporaryDirectory(prefix='assemble-', dir=build) as directory:
     patch_sources = ('apply-sync.py', 'codex-sync-source.mjs', 'codex-sync-integration.fragment', 'codex-sync-offline.fragment')
     for filename in patch_sources:
         shutil.copy2(payload / filename, preview)
-    run(sys.executable, preview / 'apply-sync.py')
+    run(sys.executable, preview / 'apply-sync.py', snapshot.parent)
     runtime_files = sorted(dist.glob('*.mjs'))
-    t3_info = plistlib.loads((t3 / 'Info.plist').read_bytes())
+    # Syntax-check every generated module with the same runtime that will load it.
+    electron = t3 / 'MacOS' / plistlib.loads((snapshot / 'Info.plist').read_bytes())['CFBundleExecutable']
+    for file in runtime_files:
+        checked = subprocess.run([str(electron), '--check', str(file)], env=os.environ | {'ELECTRON_RUN_AS_NODE': '1'},
+                                 capture_output=True, text=True)
+        if checked.returncode != 0:
+            sys.exit(f'Patched module {file.name} failed the syntax check:\n{checked.stderr.strip()}')
+    t3_info = plistlib.loads((snapshot / 'Info.plist').read_bytes())
     manifest = {
         't3Build': t3_info['CFBundleVersion'],
-        'archiveSHA256': sha256(t3 / 'Resources/app.asar'),
+        'archiveSHA256': sha256(snapshot / 'Resources/app.asar'),
         'supportsCustomProjectSync': True,
         'shareT3Client': True,
         'supervisedSync': True,

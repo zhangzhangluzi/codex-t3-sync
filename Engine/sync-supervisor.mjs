@@ -1,21 +1,39 @@
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { StandbyMonitor } from './sync-standby.mjs';
+import { StandbyMonitor, writeStateFile } from './sync-standby.mjs';
 
 const run = promisify(execFile);
-const guard = JSON.parse(process.env.CODEX_T3_SYNC_GUARD ?? 'null');
+// launch-worker.mjs exits with EX_TEMPFAIL for a startup failure that is worth retrying.
+const transientExitCode = 75;
+
+// A launch configuration that cannot be used does not improve by restarting. Report it
+// and exit successfully, so launchd's KeepAlive does not restart the job every few seconds.
+function refuseConfiguration(message) {
+  const configuration = process.env.CODEX_T3_SYNC_CONFIG;
+  if (typeof configuration === 'string' && isAbsolute(configuration)) {
+    try {
+      writeStateFile(join(dirname(configuration), 'worker-startup.json'),
+        JSON.stringify({ message, occurredAt: Date.now() }) + '\n');
+    } catch {}
+  }
+  process.stderr.write(message + '\n');
+  process.exit(0);
+}
+
+let guard = null;
+try { guard = JSON.parse(process.env.CODEX_T3_SYNC_GUARD ?? 'null'); } catch {}
 if (!Array.isArray(guard) || guard.length !== 5 || !guard.every((value) => typeof value === 'string')) {
-  throw new Error('后台启动校验配置不完整。');
+  refuseConfiguration('后台启动校验配置不完整。');
 }
 const [validator, home, , port, payload] = guard;
 const support = join(home, 'Library/Application Support/Codex T3 Sync');
 if (![validator, home, payload].every(isAbsolute) || process.env.CODEX_T3_SYNC_CONFIG !== join(support, 'sync.json')) {
-  throw new Error('后台启动配置目录不一致。');
+  refuseConfiguration('后台启动配置目录不一致。');
 }
 const stateFile = join(support, 'worker-process.json');
 const base = join(home, '.t3');
@@ -37,14 +55,15 @@ let observerCheckedAt = null;
 let heartbeatWrittenAt = 0;
 let sampling;
 let t3DesktopPID = null;
+let reaping;
+let unfinishedWorkUnreadableSince = null;
+const unreadableWorkLimitMs = 5 * 60 * 1000;
 
 function writeState(mode, workerPID, lastWorkerPID, handoff = false) {
-  const temporary = stateFile + '.' + process.pid;
   heartbeatWrittenAt = Date.now();
   try {
-    writeFileSync(temporary, JSON.stringify({ supervisorPID: process.pid, workerPID, mode, lastWorkerPID,
-      observerCheckedAt, handoff }) + '\n', { mode: 0o600 });
-    renameSync(temporary, stateFile);
+    writeStateFile(stateFile, JSON.stringify({ supervisorPID: process.pid, workerPID, mode, lastWorkerPID,
+      observerCheckedAt, handoff }) + '\n');
   } catch (error) {
     process.stderr.write('无法保存同步后台状态（' + (error.code ?? 'unknown') + '）。\n');
   }
@@ -81,15 +100,20 @@ async function sampleMonitor() {
   }
 }
 
+// The same executable also runs scripts in Node mode: this supervisor, the sync
+// workers and T3's own server. Those always name a script or a Node loader option.
+const nodeModeArguments = /(?:^| )(?:--import|--require|-r|--eval|-e|--print|-p|--loader|--experimental-loader|--type)(?:[ =]|$)|\.[cm]?js(?: |$)/;
+
 function findT3DesktopPID(stdout) {
   for (const line of stdout.split('\n')) {
     const processRow = /^\s*(\d+)\s+(.*)$/.exec(line);
     if (!processRow) continue;
     const [, pid, command] = processRow;
-    if (!command.startsWith(process.execPath)) continue;
+    if (!command.startsWith(process.execPath) || Number(pid) === process.pid || Number(pid) === worker?.child.pid) continue;
     const argumentsAfterExecutable = command.slice(process.execPath.length);
-    // The same executable also hosts the sync workers and T3's Electron helpers.
     if (argumentsAfterExecutable === '' || /^ -psn_\d+_\d+$/.test(argumentsAfterExecutable)) return pid;
+    // The app opened with extra arguments, e.g. from a terminal or with `open --args`.
+    if (argumentsAfterExecutable.startsWith(' ') && !nodeModeArguments.test(argumentsAfterExecutable)) return pid;
   }
   return null;
 }
@@ -116,16 +140,60 @@ function hasUnfinishedT3Work() {
   try {
     db = new DatabaseSync(join(base, 'userdata/statev2.sqlite'), { readOnly: true });
     db.exec('PRAGMA busy_timeout = 50');
-    return Boolean(db.prepare(`
+    const busy = Boolean(db.prepare(`
       SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs
         WHERE status IN ('preparing', 'starting', 'running', 'waiting'))
         OR EXISTS(SELECT 1 FROM orchestration_v2_projection_provider_threads
           WHERE json_array_length(payload_json, '$.pendingBackgroundTasks') > 0) AS busy
     `).get().busy);
+    unfinishedWorkUnreadableSince = null;
+    return busy;
   } catch {
-    return true;
+    // Keep serving while the state is briefly unreadable, but not indefinitely
+    // after T3 has closed.
+    unfinishedWorkUnreadableSince ??= Date.now();
+    return Date.now() - unfinishedWorkUnreadableSince < unreadableWorkLimitMs;
   } finally {
     db?.close();
+  }
+}
+
+function readStartupFailure() {
+  try {
+    return JSON.parse(readFileSync(startupFailure, 'utf8'));
+  } catch (error) {
+    return error.code === 'ENOENT' ? null : {};
+  }
+}
+
+// Stop an unresponsive worker together with every process it started, such as
+// Codex app servers and transcript lock holders. The worker stays in this job's
+// process group, so launchd still ends all of them when the job itself stops.
+async function killWorkerTree(entry) {
+  const root = entry.child.pid;
+  try { process.kill(root, 'SIGSTOP'); } catch {}
+  const tree = [];
+  try {
+    const { stdout } = await run('/bin/ps', ['-axo', 'pid=,ppid='], { timeout: 2500, maxBuffer: 4 * 1024 * 1024 });
+    const children = new Map();
+    for (const line of stdout.split('\n')) {
+      const row = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+      if (!row) continue;
+      const [pid, parent] = [Number(row[1]), Number(row[2])];
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(pid);
+    }
+    for (let index = 0, pending = [root]; index < pending.length; index++) {
+      for (const child of children.get(pending[index]) ?? []) {
+        if (child === process.pid || pending.includes(child)) continue;
+        pending.push(child);
+        tree.push(child);
+      }
+    }
+  } catch {}
+  if (entry.child.exitCode === null && entry.child.signalCode === null) entry.child.kill('SIGKILL');
+  for (const pid of tree) {
+    try { process.kill(pid, 'SIGKILL'); } catch {}
   }
 }
 
@@ -174,18 +242,25 @@ function start(mode, waking) {
     }
     writeState(mode, null);
     if (entry.stopping) return;
+    const failure = reason === 0 || reason === transientExitCode ? readStartupFailure() : null;
+    const transient = reason === transientExitCode || failure?.transient === true;
     // A refused startup validation needs a new configuration or explicit retry.
     // Repeatedly launching the same failed worker can repeat a macOS prompt.
-    if (reason === 0 && existsSync(startupFailure)) {
+    if (failure !== null && !transient) {
       rejectedInput = entry.input;
       retryAt = Infinity;
       return;
     }
     failures = Date.now() - entry.startedAt >= 30000 ? 0 : failures + 1;
-    retryAt = Date.now() + Math.min(30000, 1000 * 2 ** failures);
+    // A temporary startup failure, such as a busy instance lock, is retried more patiently.
+    retryAt = Date.now() + Math.min(transient ? 60000 : 30000, 1000 * 2 ** failures);
     process.stderr.write(`同步进程退出（${mode}，${reason}），后台将重试。\n`);
   };
-  child.once('error', (error) => ended(error.code ?? 'spawn'));
+  // After a successful spawn, 'error' reports a failed signal or message, not an exit.
+  child.on('error', (error) => {
+    if (child.pid === undefined) ended(error.code ?? 'spawn');
+    else process.stderr.write('同步进程通信失败（' + (error.code ?? 'unknown') + '）。\n');
+  });
   child.once('exit', (code, signal) => ended(signal ?? code));
 }
 
@@ -199,7 +274,8 @@ function stop(park) {
   entry.stopTimer = setTimeout(() => {
     if (worker !== entry || entry.child.exitCode !== null || entry.child.signalCode !== null) return;
     process.stderr.write('旧同步进程交接超时，结束该进程后将核对写入记录。\n');
-    entry.child.kill('SIGKILL');
+    // No replacement starts until the old worker's processes have been signalled.
+    reaping = killWorkerTree(entry).finally(() => { reaping = undefined; });
   }, handoffGraceMs).unref();
 }
 
@@ -212,7 +288,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 
 let desired = 'offline';
 let wasOpen = false;
-while (!stopping || worker !== undefined) {
+while (!stopping || worker !== undefined || reaping !== undefined) {
   if (!stopping) {
     try {
       const open = await t3IsOpen();
@@ -236,7 +312,7 @@ while (!stopping || worker !== undefined) {
         desired = next;
       }
       if (worker !== undefined && worker.mode !== desired) stop();
-      if (!stopping && worker === undefined && !standby && Date.now() >= retryAt) start(desired);
+      if (!stopping && worker === undefined && !reaping && !standby && Date.now() >= retryAt) start(desired);
       let generation;
       try {
         generation = await sampleMonitor();
@@ -246,11 +322,11 @@ while (!stopping || worker !== undefined) {
         }
       } catch (error) {
         // Wake the worker to diagnose a failed observer while it was in standby.
-        if (!stopping && standby && worker === undefined && Date.now() >= retryAt) start(desired, standby);
+        if (!stopping && standby && worker === undefined && !reaping && Date.now() >= retryAt) start(desired, standby);
         throw error;
       }
       if (!stopping && desired === 'offline') {
-        if (worker === undefined && Date.now() >= retryAt) {
+        if (worker === undefined && !reaping && Date.now() >= retryAt) {
           if (!standby || generation !== standby.generation || Date.now() >= standby.retryAt) start(desired, standby);
         } else if (worker?.mode === 'offline' && worker.park?.generation === generation &&
             Date.now() - worker.idleSince >= idleBeforeStandbyMs) {

@@ -76,6 +76,29 @@ static int hold_transcript_writer(const char *home, const char *thread) {
     return bytes == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+static int pixel_dimension(CFDictionaryRef properties, CFStringRef key, int64_t *value) {
+    CFTypeRef number = CFDictionaryGetValue(properties, key);
+    return number != NULL && CFGetTypeID(number) == CFNumberGetTypeID() &&
+        CFNumberGetValue((CFNumberRef)number, kCFNumberSInt64Type, value) && *value > 0;
+}
+
+// Read the declared size from the header so oversized images are refused before any pixels are decoded.
+static int acceptable_dimensions(CGImageSourceRef source) {
+    const int64_t limit = 100 * 1000 * 1000;
+    const void *keys[] = { kCGImageSourceShouldCache };
+    const void *values[] = { kCFBooleanFalse };
+    CFDictionaryRef options = CFDictionaryCreate(NULL, keys, values, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef properties = options == NULL ? NULL : CGImageSourceCopyPropertiesAtIndex(source, 0, options);
+    int64_t width = 0;
+    int64_t height = 0;
+    const int known = properties != NULL && pixel_dimension(properties, kCGImagePropertyPixelWidth, &width) &&
+        pixel_dimension(properties, kCGImagePropertyPixelHeight, &height);
+    if (properties != NULL) CFRelease(properties);
+    if (options != NULL) CFRelease(options);
+    return known && width <= limit && height <= limit / width;
+}
+
 static int decode_codex_image(void) {
     const size_t limit = 10 * 1024 * 1024;
     UInt8 *bytes = malloc(limit + 1);
@@ -98,7 +121,8 @@ static int decode_codex_image(void) {
     CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, (CFIndex)count, kCFAllocatorNull);
     CGImageSourceRef source = data == NULL ? NULL : CGImageSourceCreateWithData(data, NULL);
     int valid = 0;
-    if (source != NULL && CGImageSourceGetStatus(source) == kCGImageStatusComplete && CGImageSourceGetCount(source) > 0) {
+    if (source != NULL && CGImageSourceGetStatus(source) == kCGImageStatusComplete && CGImageSourceGetCount(source) > 0 &&
+        acceptable_dimensions(source)) {
         const int edge = 16;
         CFNumberRef max_edge = CFNumberCreate(NULL, kCFNumberIntType, &edge);
         const void *keys[] = { kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceThumbnailMaxPixelSize,

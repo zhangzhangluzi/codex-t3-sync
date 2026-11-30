@@ -1,8 +1,34 @@
-import { lstatSync, readFileSync, readdirSync, watch } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmSync, watch, writeFileSync,
+} from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import {
-  codexDirectoryMatches, codexImageRolloutId, readCodexSyncConfig, watchT3DatabaseWrites, writeCodexSyncState,
+  codexDirectoryMatches, codexImageRolloutId, readCodexSyncConfig, watchT3DatabaseWrites,
 } from './codex-sync-source.mjs';
+
+// Write a state file through a new, exclusively created temporary file that is
+// flushed before it replaces the previous version.
+export function writeStateFile(path, text) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  let descriptor = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  let replaced = false;
+  try {
+    writeFileSync(descriptor, text);
+    fsyncSync(descriptor);
+    closeSync(descriptor);
+    descriptor = undefined;
+    renameSync(temporary, path);
+    replaced = true;
+    try {
+      const folder = openSync(dirname(path), constants.O_RDONLY);
+      try { fsyncSync(folder); } finally { closeSync(folder); }
+    } catch {}
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+    if (!replaced) rmSync(temporary, { force: true });
+  }
+}
 
 const rolloutPath = /^(sessions|archived_sessions)\/(?:[^/]+\/)*rollout-[^/]+\.jsonl$/;
 const imageName = /^[a-z0-9_-]{1,180}\.[a-z0-9]{1,12}$/i;
@@ -112,7 +138,7 @@ export class StandbyMonitor {
 
   async #save() {
     if (!this.#journalDirty) return;
-    await writeCodexSyncState(this.journal, JSON.stringify({
+    writeStateFile(this.journal, JSON.stringify({
       version: 1, observed: this.generation, checked: this.#checked,
       configurationRevision: this.#config?.configurationRevision ?? null,
     }) + '\n');

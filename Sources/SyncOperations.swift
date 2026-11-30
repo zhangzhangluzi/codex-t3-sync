@@ -35,6 +35,10 @@ func syncLoginSession() -> String? {
 struct WorkerStartupFailure: Codable, Equatable, Sendable {
     let message: String
     let occurredAt: Int64
+    /// Set by the worker for temporary failures (busy instance lock, validator timeout); the supervisor retries these.
+    var transient: Bool? = nil
+
+    var isRetrying: Bool { transient == true }
 }
 
 struct DirectoryRecoveryConflict: Equatable, Encodable, Sendable {

@@ -396,36 +396,47 @@ async function readTranscriptAttachment(directory, attachment) {
     });
     if (!info?.isFile()) continue;
     if (!imageExtensions) return { path };
+    // Codex accepts at most maxCodexImageBytes per image. A larger T3 picture stays unavailable.
+    if (info.size > maxCodexImageBytes) continue;
     const data = await readFile(path).catch((error) => {
       if (error.code === 'ENOENT' || error.code === 'EACCES') return null;
       throw error;
     });
-    if (data === null) continue;
+    if (data === null || data.length > maxCodexImageBytes) continue;
     return { path, image: 'data:' + attachment.mimeType + ';base64,' + data.toString('base64') };
   }
   return null;
 }
 
-async function renderT3TranscriptMessages(messages, attachmentsDir) {
+// wantsPicture(message, key, timestamp) can skip reading a screenshot the caller will not write.
+// A skipped picture has an undefined URL and must not be emitted.
+async function renderT3TranscriptMessages(messages, attachmentsDir, wantsPicture = undefined) {
   const assets = await realpath(attachmentsDir).catch(() => null);
   const rendered = [];
   for (const message of messages) {
     if (typeof message.id !== 'string' || !message.id ||
         (message.role !== 'user' && message.role !== 'assistant')) continue;
+    const created = new Date(message.createdAt);
+    const timestamp = Number.isNaN(created.getTime()) ? null : created.toISOString();
     const parts = [message.text ?? ''];
     const pictures = [];
     const occurrences = new Map();
     let unavailable = 0;
     for (const attachment of message.attachments ?? []) {
-      const asset = await readTranscriptAttachment(assets, attachment);
       const label = 'T3 原附件 ' + (attachment.name ?? '文件');
       if (isTranscriptScreenshot(message, attachment)) {
         const occurrence = occurrences.get(attachment.id) ?? 0;
         occurrences.set(attachment.id, occurrence + 1);
-        const picture = { key: JSON.stringify([attachment.id, occurrence]), url: asset?.image ?? null, label };
+        const key = JSON.stringify([attachment.id, occurrence]);
+        const wanted = wantsPicture === undefined || wantsPicture(message, key, timestamp);
+        const asset = wanted ? await readTranscriptAttachment(assets, attachment) : null;
+        const picture = { key, url: wanted ? asset?.image ?? null : undefined, label };
         pictures.push(picture);
         parts.push(picture);
-      } else if (asset?.path) {
+        continue;
+      }
+      const asset = await readTranscriptAttachment(assets, attachment);
+      if (asset?.path) {
         parts.push('本地附件 ' + asset.path);
       } else {
         parts.push(label);
@@ -434,7 +445,7 @@ async function renderT3TranscriptMessages(messages, attachmentsDir) {
     }
     const text = parts.filter((part) => typeof part === 'string' && part.length > 0).join('\n\n');
     if (text || pictures.length) rendered.push({
-      id: message.id, role: message.role, text, parts, pictures, unavailable, timestamp: new Date(message.createdAt).toISOString(),
+      id: message.id, role: message.role, text, parts, pictures, unavailable, timestamp: created.toISOString(),
     });
   }
   return rendered;
@@ -712,6 +723,27 @@ function transcriptPlan(records, messages, after) {
   return { pending, added, repairs, positions, seed: checkpoint ? undefined : legacy?.ids };
 }
 
+const maxTranscriptRolloutBytes = 256 * 1024 * 1024;
+
+// Read only the T3 screenshots that transcriptPlan can write. A tracked record already names
+// the picture keys it contains. Older untracked copies compare image data, so they read everything.
+function transcriptPictureFilter(records, options) {
+  if (records[0]?.payload?.t3_transcript_tracking !== 1) return undefined;
+  const recorded = new Map();
+  for (const record of records) {
+    if (typeof record.t3_transcript_message !== 'string') continue;
+    recorded.set(record.t3_transcript_message, Array.isArray(record.t3_transcript_images) ? record.t3_transcript_images : null);
+  }
+  const after = options.after ?? null;
+  return (message, key, timestamp) => {
+    if (after !== null && timestamp !== null && Date.parse(timestamp) < after) return false;
+    // An inspection only counts pending pictures. It never writes a new message.
+    if (!recorded.has(message.id)) return !options.inspectOnly;
+    const keys = recorded.get(message.id);
+    return keys === null || !keys.includes(key);
+  };
+}
+
 function transcriptTurnProof(records, indices) {
   const expected = new Map();
   let turnId;
@@ -752,27 +784,56 @@ function isMigratedT3Transcript(payload) {
     payload.t3_transcript_source === undefined;
 }
 
-async function importedTranscriptTurns(thread, sourceThreadId, codexHome, restored = false) {
-  const rows = (await readFile(thread.rollout, 'utf8')).trimEnd().split('\n');
-  const { payload } = JSON.parse(rows[0]);
-  // Codex drops extension fields when converting an imported rollout to paginated history.
-  const migrated = isMigratedT3Transcript(payload) &&
-    (restored || thread.id === t3TranscriptNativeId(codexHome, sourceThreadId));
-  if (payload?.id !== thread.id || (!migrated && payload?.t3_transcript_source !== sourceThreadId)) {
-    throw new Error('The imported history no longer matches the T3 conversation');
+// Yield each LF-terminated line without loading the whole rollout. Codex may still be
+// writing the final line, so an unterminated tail is ignored until a later read.
+async function* completeRolloutLines(path) {
+  const file = await open(path, 'r');
+  try {
+    let parts = [];
+    for await (const chunk of file.createReadStream({ autoClose: false, highWaterMark: 1024 * 1024 })) {
+      let start = 0;
+      for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
+        const piece = chunk.subarray(start, end);
+        yield (parts.length ? Buffer.concat([...parts, piece]) : piece).toString('utf8');
+        parts = [];
+      }
+      if (start < chunk.length) parts.push(chunk.subarray(start));
+    }
+  } finally {
+    await file.close();
   }
-  return new Set(rows.slice(1).flatMap((line) => {
-    if (!line.includes('"task_started"')) return [];
+}
+
+async function importedTranscriptTurns(thread, sourceThreadId, codexHome, restored = false) {
+  const turns = new Set();
+  let migrated;
+  for await (const line of completeRolloutLines(thread.rollout)) {
+    if (migrated === undefined) {
+      const { payload } = JSON.parse(line);
+      // Codex drops extension fields when converting an imported rollout to paginated history.
+      migrated = isMigratedT3Transcript(payload) &&
+        (restored || thread.id === t3TranscriptNativeId(codexHome, sourceThreadId));
+      if (payload?.id !== thread.id || (!migrated && payload?.t3_transcript_source !== sourceThreadId)) {
+        throw new Error('The imported history no longer matches the T3 conversation');
+      }
+      continue;
+    }
+    if (!line.includes('"task_started"')) continue;
     const record = JSON.parse(line);
-    if (isImportedTranscriptTurn(record)) return [record.payload.turn_id];
-    if (!migrated || record.type !== 'event_msg' || record.payload.type !== 'task_started') return [];
+    if (isImportedTranscriptTurn(record)) {
+      turns.add(record.payload.turn_id);
+      continue;
+    }
+    if (!migrated || record.type !== 'event_msg' || record.payload.type !== 'task_started') continue;
     const turn = record.payload;
     const synthetic = turn.model_context_window === null && turn.collaboration_mode_kind === 'default' &&
       turn.root_turn_id === turn.turn_id && turn.turn_attribution?.turn_id === turn.turn_id &&
       turn.turn_attribution?.turn_trigger === null &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(turn.turn_id);
-    return synthetic ? [turn.turn_id] : [];
-  }));
+    if (synthetic) turns.add(turn.turn_id);
+  }
+  if (migrated === undefined) throw new Error('Could not read the imported Codex conversation header');
+  return turns;
 }
 
 async function appendT3TranscriptRollout(config, sourceThreadId, native, messages, attachmentsDir, canApply, verify, options) {
@@ -782,10 +843,11 @@ async function appendT3TranscriptRollout(config, sourceThreadId, native, message
   const relativePath = relative(config.codexHome, file);
   if ((!relativePath.startsWith('sessions' + sep) && !relativePath.startsWith('archived_sessions' + sep)) ||
       !basename(file).endsWith('-' + native.id + '.jsonl')) return { state: 'conflict' };
-  const rendered = await renderT3TranscriptMessages(messages, attachmentsDir);
   const before = await lstat(file, { bigint: true }).catch(() => null);
   if (!before) return { state: 'missing' };
   if (!before.isFile() || before.uid !== BigInt(process.getuid()) || await realpath(file) !== file) return { state: 'conflict' };
+  // The rewrite holds several copies of the rollout in memory. Leave a very large file untouched.
+  if (before.size > BigInt(maxTranscriptRolloutBytes)) return { state: 'format' };
   const original = await readFile(file);
   const current = await lstat(file, { bigint: true }).catch(() => null);
   if (!current || !sameTranscriptFile(before, current)) return { state: 'deferred' };
@@ -805,6 +867,7 @@ async function appendT3TranscriptRollout(config, sourceThreadId, native, message
       header.payload.t3_transcript_source !== sourceThreadId) return { state: 'conflict' };
   if (header.payload.history_mode !== 'legacy' || records.some((record) => record.ordinal !== undefined)) return { state: 'format' };
 
+  const rendered = await renderT3TranscriptMessages(messages, attachmentsDir, transcriptPictureFilter(records, options));
   const plan = transcriptPlan(records, rendered, options.after ?? null);
   if (plan === null) return { state: 'conflict' };
   const { positions, pending, repairs, added, seed } = plan;
@@ -1304,7 +1367,12 @@ async function readHistoryImage(config, ref) {
   const segment = await openImageHistoryFile(config, ref.path).catch(() => null);
   if (!segment) return null;
   try {
-    const intact = (stat) => ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every((key) => stat[key] === ref.meta[key]);
+    // A rollout is append-only while Codex keeps writing it. Growth after indexing keeps the
+    // indexed bytes in place. Any other change requires a fresh index.
+    const end = ref.range ? ref.range.offset + ref.range.length : ref.offset + ref.length;
+    const intact = (stat) => stat.dev === ref.meta.dev && stat.ino === ref.meta.ino && (stat.size > ref.meta.size
+      ? ref.meta.size >= end
+      : ['size', 'mtimeMs', 'ctimeMs'].every((key) => stat[key] === ref.meta[key]));
     if (!intact(segment.meta)) return null;
     if (ref.range) {
       const data = await readT3ArchiveBytes(segment.file, ref.range.length, ref.range.offset);
@@ -1505,7 +1573,8 @@ async function readCodexDesktopProjects(codexHome, includePlacement = false) {
   })) {
     const database = new DatabaseSync(databasePath, { readOnly: true });
     try {
-      database.exec('PRAGMA busy_timeout = 500');
+      // node:sqlite blocks the T3 server event loop while it waits for a lock.
+      database.exec('PRAGMA busy_timeout = 150');
       const projects = readDesktopSetting(database, 'local-projects', undefined);
       nativeIds = readDesktopSetting(database, desktopProjectMappingKey, {})[host] ?? {};
       storedPlacement = placement((key, fallback) => readDesktopSetting(database, key, fallback));
@@ -1610,10 +1679,38 @@ export async function resolveProjectAssignmentTarget(target, catalog) {
 export async function writeCodexSyncState(path, text) {
   const temp = path + '.' + randomUUID() + '.tmp';
   try {
-    await writeFile(temp, text, { mode: 0o600, flag: 'wx' });
+    const file = await open(temp, 'wx', 0o600);
+    try {
+      await file.writeFile(text);
+      // Flush before rename so a crash cannot publish an empty or partial state file.
+      await file.sync();
+    } finally {
+      await file.close();
+    }
     await rename(temp, path);
   } finally {
     await unlink(temp).catch(() => {});
+  }
+}
+
+const staleTranscriptTemporary = /^\.t3-transcript-(?:follow-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// Publishing stages files beside the rollouts. A crash can leave one behind, so remove old
+// staging files owned by this user. A recent one may belong to a write in progress.
+async function removeStaleTranscriptTemporaries(codexHome, olderThanMs = 60 * 60 * 1000) {
+  const cutoff = Date.now() - olderThanMs;
+  for (const name of ['sessions', 'archived_sessions']) {
+    const root = join(codexHome, name);
+    const entries = await readdir(root, { recursive: true, withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isFile() || !staleTranscriptTemporary.test(entry.name)) continue;
+      const path = join(entry.parentPath, entry.name);
+      const place = relative(root, path);
+      if (isAbsolute(place) || place.startsWith('..')) continue;
+      const meta = await lstat(path).catch(() => null);
+      if (!meta?.isFile() || meta.uid !== process.getuid() || meta.mtimeMs > cutoff) continue;
+      await unlink(path).catch(() => {});
+    }
   }
 }
 
@@ -1809,6 +1906,12 @@ export class CodexHistoryReader {
   #readTurns = new Map();
   #lastFullScan = 0;
   #transcriptWriterCompatibility;
+  #ready;
+  // Listed threads the last full scan could not sync, and unlisted IDs on a short backoff.
+  // A file event for them alone does not repeat the full scan. The periodic scan still does.
+  #unsyncableIds = new Set();
+  #cleanupStarted = false;
+  #unlistedUntil = new Map();
 
   constructor(config) {
     this.config = config;
@@ -1819,8 +1922,20 @@ export class CodexHistoryReader {
     if (this.#child) this.#disconnect(this.#child);
   }
 
-  async #connect() {
-    if (this.#child) return;
+  // Every caller waits for the same handshake. A request must not reach the app-server
+  // before initialize completes.
+  #connect() {
+    if (!this.#ready) {
+      const ready = this.#start().catch((error) => {
+        if (this.#ready === ready) this.#ready = undefined;
+        throw error;
+      });
+      this.#ready = ready;
+    }
+    return this.#ready;
+  }
+
+  async #start() {
     const child = spawn(this.config.codexBinary, ['app-server', '--listen', 'stdio://'], {
       env: { ...process.env, CODEX_HOME: this.config.codexHome },
       stdio: ['pipe', 'pipe', 'ignore'],
@@ -1863,16 +1978,30 @@ export class CodexHistoryReader {
         capabilities: { experimentalApi: true },
       });
       this.cliVersion = /\/(\d+\.\d+[^\s]*)/.exec(initialized.userAgent ?? '')?.[1];
+      child.stdin.write('{"method":"initialized","params":{}}\n');
     } catch (error) {
       this.#disconnect(child);
       throw error;
     }
-    child.stdin.write('{"method":"initialized","params":{}}\n');
+  }
+
+  // Stop the app-server and wait until it no longer uses its home directory.
+  async #shutdown() {
+    const child = this.#child;
+    if (!child) return;
+    const exited = child.exitCode !== null || child.signalCode !== null ? Promise.resolve()
+      : new Promise((resolve) => {
+        const timer = setTimeout(resolve, 5000);
+        child.once('close', () => { clearTimeout(timer); resolve(); });
+      });
+    this.#disconnect(child);
+    await exited;
   }
 
   #disconnect(child) {
-    if (this.#child !== child) return;
+    if (!child || this.#child !== child) return;
     this.#child = undefined;
+    this.#ready = undefined;
     this.#transcriptWriterCompatibility = undefined;
     child.kill();
     for (const request of this.#pending.values()) {
@@ -1884,11 +2013,18 @@ export class CodexHistoryReader {
 
   #send(method, params) {
     const child = this.#child;
+    if (!child) return Promise.reject(new Error('Codex history reader disconnected'));
     const id = ++this.#nextId;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.#disconnect(child), 18000);
       this.#pending.set(id, { method, timer, resolve, reject });
-      child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
+      try {
+        child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
+      } catch (error) {
+        clearTimeout(timer);
+        this.#pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -1896,10 +2032,14 @@ export class CodexHistoryReader {
     await this.#connect();
     const data = [];
     let cursor = null;
+    const visited = new Set();
     do {
       const page = await this.#send(method, { ...params, cursor });
       data.push(...(mapEntry === undefined ? page.data : page.data.map(mapEntry)));
       cursor = page.nextCursor ?? null;
+      // A repeated cursor would return the same page forever, and the list would be incomplete.
+      if (cursor !== null && visited.has(cursor)) throw new Error(method + ' returned a repeated page cursor');
+      visited.add(cursor);
     } while (cursor !== null);
     return data;
   }
@@ -2094,7 +2234,12 @@ export class CodexHistoryReader {
       const { payload } = await readRolloutHeader(file);
       if (payload?.id !== nativeId || payload.t3_transcript_source !== source.thread_id ||
           payload.t3_history_restore_request !== requestId) return { state: 'historyRestorePresent' };
-      const records = (await readFile(file, 'utf8')).trimEnd().split('\n').slice(1).map((line) => JSON.parse(line));
+      const records = [];
+      let header = true;
+      for await (const line of completeRolloutLines(file)) {
+        if (header) header = false;
+        else if (line.trim()) records.push(JSON.parse(line));
+      }
       const selected = new Set(records.flatMap((row, index) => row.t3_transcript_message === undefined ? [] : [index]));
       proof = transcriptTurnProof(records, selected);
     } else {
@@ -2166,8 +2311,26 @@ export class CodexHistoryReader {
     const verify = (proof) => this.verifyT3TranscriptVisibility(nativeId, proof).catch(() => false);
     return appendT3TranscriptRollout(this.config, sourceThreadId, native, messages, attachmentsDir, canApply, verify, {
       ...options,
-      writerCompatible: () => this.#transcriptWriterCompatibility ??= this.#probeTranscriptWriter(),
+      writerCompatible: () => this.#writerCompatible(),
     });
+  }
+
+  // Codex's answer is kept for this app-server connection. A probe that could not run
+  // (timeout, spawn or cleanup failure) is retried later instead of disabling follow-ups.
+  #writerCompatible() {
+    const cached = this.#transcriptWriterCompatibility;
+    if (typeof cached === 'boolean') return Promise.resolve(cached);
+    if (cached?.promise) return cached.promise;
+    if (cached?.retryAt > Date.now()) return Promise.resolve(false);
+    const state = {};
+    state.promise = this.#probeTranscriptWriter().catch(() => 'error').then((result) => {
+      if (this.#transcriptWriterCompatibility === state) {
+        this.#transcriptWriterCompatibility = result === 'error' ? { retryAt: Date.now() + 60000 } : result === 'verified';
+      }
+      return result === 'verified';
+    });
+    this.#transcriptWriterCompatibility = state;
+    return state.promise;
   }
 
   async #probeTranscriptWriter() {
@@ -2187,15 +2350,17 @@ export class CodexHistoryReader {
           await isolated.#send('thread/resume', { threadId: copy.id, excludeTurns: true });
           return { state: 'unsupported' };
         } catch (error) {
+          // Without an RPC error the app-server did not answer, so the probe is inconclusive.
+          if (error.rpcMessage === undefined) return { state: 'error' };
           return { state: error.rpcMessage === 'thread ' + copy.id + ' already has an active writer' ? 'verified' : 'unsupported' };
         }
       });
-      return guard.state === 'verified';
+      return guard.state === 'verified' || guard.state === 'unsupported' ? guard.state : 'error';
     } catch {
-      return false;
+      return 'error';
     } finally {
-      isolated.close();
-      await rm(home, { recursive: true, force: true });
+      await isolated.#shutdown().catch(() => {});
+      await rm(home, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
     }
   }
 
@@ -2237,13 +2402,23 @@ export class CodexHistoryReader {
   }
 
   async changes(change = { rescan: true, ids: new Set() }) {
+    if (!this.#cleanupStarted) {
+      this.#cleanupStarted = true;
+      removeStaleTranscriptTemporaries(this.config.codexHome).catch(() => {});
+    }
     try {
       let inventory = this.#inventory;
-      if (!inventory || change.rescan || change.discoverIds?.length || Date.now() - this.#lastFullScan >= 60000 ||
-          [...change.ids].some((id) => !inventory.records.has(id))) {
+      const now = Date.now();
+      const unknown = inventory ? [...change.ids].filter((id) => !inventory.records.has(id) &&
+        !this.#unsyncableIds.has(id) && !(this.#unlistedUntil.get(id) > now)) : [];
+      if (!inventory || change.rescan || change.discoverIds?.length || now - this.#lastFullScan >= 60000 ||
+          unknown.length > 0) {
         inventory = await this.#refreshInventory(change.discoverIds);
+        for (const id of unknown) {
+          if (!inventory.present.has(id)) this.#unlistedUntil.set(id, Date.now() + 15000);
+        }
       } else {
-        const ids = new Set(change.ids);
+        const ids = new Set([...change.ids].filter((id) => inventory.records.has(id)));
         if (change.pollActive) await this.#collectChangedActiveRollouts(inventory.records, ids);
         for (const id of ids) {
           const current = inventory.records.get(id);
@@ -2352,6 +2527,10 @@ export class CodexHistoryReader {
       archiveStates.set(kept.id, kept.archived);
     }
     this.#lastFullScan = Date.now();
+    this.#unsyncableIds = new Set([...present].filter((id) => !records.has(id)));
+    for (const [id, until] of this.#unlistedUntil) {
+      if (until <= this.#lastFullScan || present.has(id)) this.#unlistedUntil.delete(id);
+    }
     for (const id of this.observed.keys()) {
       if (!present.has(id)) this.forgetObserved(id);
     }
@@ -2439,7 +2618,8 @@ export class CodexHistoryReader {
   }
 
   async read(thread, paired, transcriptSource, whole = false, after = null, restored = undefined) {
-    this.#readTurns.delete(thread.id);
+    // Another sync task can read this thread at the same time. A stored read is keyed by the
+    // rollout version, so keep it until a newer result replaces it or markObserved consumes it.
     let restoredTranscript = false;
     if (restored && transcriptSource === undefined && thread.originator === 'T3 Code') {
       const { payload } = await readRolloutHeader(thread.rollout);

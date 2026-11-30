@@ -446,7 +446,7 @@ struct SyncService: Sendable {
         try withServiceLock {
             let config = try settings()
             guard !fs.fileExists(atPath: directoryChange.path) else { throw SyncError("请先恢复上次目录配置。") }
-            guard jobInfo() == nil else { throw SyncError("请先停用后台，再设置新对话的开始时间。") }
+            guard try loadedJobInfo() == nil else { throw SyncError("请先停用后台，再设置新对话的开始时间。") }
             var controls = try readControls(configuration: config)
             controls.projectRoot = try canonicalProjectRoot(root)
             if controls.conversationSyncFrom == nil {
@@ -590,7 +590,8 @@ struct SyncService: Sendable {
                 WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state IN ('review', 'queued')
                 ORDER BY thread_id, json_extract(payload_json, '$.at'), json_extract(payload_json, '$.index'), id
                 """, arguments: arguments) { sqliteString($0, 0) ?? "" } : []
-            let images = try records.map { try JSONDecoder().decode(SyncInboundImageTask.self, from: Data($0.utf8)) }
+            // One malformed row from the engine must not hide every other record in the sheet.
+            let images = records.compactMap { try? JSONDecoder().decode(SyncInboundImageTask.self, from: Data($0.utf8)) }
             return SyncOperationDetails(home: config.codexHome, revision: config.configurationRevision, reviews: reviews,
                                         activity: activity, assignments: assignments, assignmentAudit: health?.assignmentAudit,
                                         transcriptQueue: health?.transcriptQueue ?? [], inboundImages: images)
@@ -656,13 +657,19 @@ struct SyncService: Sendable {
     }
 
     private func readImageFile(_ url: URL, limit: Int) throws -> Data {
-        let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard attributes.isRegularFile == true, attributes.isSymbolicLink != true,
-              let length = attributes.fileSize, length > 0, length <= limit else {
+        // Check the descriptor that is actually read, so a swapped-in symlink or FIFO is never followed.
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw SyncError(errno == ELOOP ? "请选择大小在允许范围内的图片文件。" : "无法读取这张图片文件。")
+        }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size > 0, info.st_size <= Int64(limit) else {
             throw SyncError("请选择大小在允许范围内的图片文件。")
         }
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
+        let length = Int(info.st_size)
         guard let data = try file.read(upToCount: limit + 1), data.count == length else {
             throw SyncError("读取时原图发生变化，请重新选择。")
         }
@@ -752,12 +759,29 @@ struct SyncService: Sendable {
             try requireIdleT3()
             guard jobPID() == previous else { throw SyncError("服务状态刚刚发生变化。请刷新状态。") }
         }
-        let loaded = jobInfo() != nil
+        let loaded = try loadedJobInfo() != nil
         if !loaded, localServerResponds() { throw SyncError("本机 \(port) 端口已经有一个服务在运行。") }
-        try ensureLaunchAgent(for: application, engine: engineManifest(at: support))
-        if loaded { try unloadJob() }
-        try bootstrapJob()
-        try waitForServer(after: previous)
+        let originalAgent = try optionalData(at: launchAgent)
+        let rewrote = try ensureLaunchAgent(for: application, engine: engineManifest(at: support))
+        do {
+            if loaded { try unloadJob() }
+            try bootstrapJob()
+            try waitForServer(after: previous)
+        } catch let failure {
+            // An unchanged definition has nothing to roll back; a rewritten one goes back to the previous state.
+            guard rewrote else { throw failure }
+            do {
+                if try loadedJobInfo() != nil { try unloadJob() }
+                try put(originalAgent, at: launchAgent)
+                if loaded, originalAgent != nil {
+                    try bootstrapJob()
+                    try waitForServer(after: nil)
+                }
+            } catch {
+                throw SyncError("后台服务没有启动，恢复原来的后台也没有完成。可以打开日志查看。\n\(failure.localizedDescription)")
+            }
+            throw failure
+        }
     }
 
     func repair() throws {
@@ -787,7 +811,7 @@ struct SyncService: Sendable {
         try fs.createDirectory(at: backup, withIntermediateDirectories: false)
         let originalAgent = try optionalData(at: launchAgent)
         if let originalAgent, !ownsLaunchAgent(originalAgent) { throw SyncError("此 Mac 的后台服务启动配置已改动。") }
-        let wasLoaded = jobInfo() != nil
+        let wasLoaded = try loadedJobInfo() != nil
         if wasLoaded {
             if jobPID() != nil { try requireIdleT3() }
             try unloadJob()
@@ -814,7 +838,7 @@ struct SyncService: Sendable {
             try waitForServer(after: nil)
         } catch let failure {
             do {
-                if jobInfo() != nil { try unloadJob() }
+                if try loadedJobInfo() != nil { try unloadJob() }
                 for name in installed.reversed() { try fs.removeItem(at: support.appendingPathComponent(name)) }
                 for name in movedToBackup.reversed() {
                     try fs.moveItem(at: backup.appendingPathComponent(name), to: support.appendingPathComponent(name))
@@ -904,8 +928,10 @@ struct SyncService: Sendable {
             if let data = try optionalData(at: launchAgent), !ownsLaunchAgent(data) {
                 throw SyncError("后台启动配置已改动，需要先核对。")
             }
-            if jobPID() != nil { try requireIdleT3() }
-            if jobInfo() != nil { try unloadJob() }
+            // A launchctl timeout throws here, so the plist is never removed while the job may still be loaded.
+            let info = try loadedJobInfo()
+            if pid(in: info) != nil { try requireIdleT3() }
+            if info != nil { try unloadJob() }
             try put(nil, at: launchAgent)
             try put(nil, at: startupFailureFile)
             try put(nil, at: healthFile)
@@ -978,6 +1004,26 @@ struct SyncService: Sendable {
         } else if fs.fileExists(atPath: url.path) {
             try fs.removeItem(at: url)
         }
+    }
+
+    /// Writes a file that belongs to T3: keeps its permissions and writes through a symlink instead of replacing it.
+    private func putT3File(_ data: Data?, at url: URL) throws {
+        guard let data else { return try put(nil, at: url) }
+        var link = stat()
+        var target = url
+        if lstat(url.path, &link) == 0, (link.st_mode & S_IFMT) == S_IFLNK {
+            guard let resolved = LocalCodexDirectory.canonical(url.path) else {
+                throw SyncError("T3 的连接设置文件指向的位置不可用。")
+            }
+            target = URL(fileURLWithPath: resolved)
+        }
+        var info = stat()
+        // `target` is already resolved, so lstat describes the real file.
+        let exists = lstat(target.path, &info) == 0
+        if exists, (info.st_mode & S_IFMT) != S_IFREG { throw SyncError("T3 的连接设置文件格式无法读取。") }
+        if !exists { try fs.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true) }
+        try data.write(to: target, options: [.atomic])
+        try fs.setAttributes([.posixPermissions: exists ? Int(info.st_mode & 0o7777) : 0o600], ofItemAtPath: target.path)
     }
 
     private func encode(_ value: some Encodable) throws -> Data {
@@ -1107,7 +1153,7 @@ struct SyncService: Sendable {
             let application = URL(fileURLWithPath: test.t3Application, isDirectory: true)
             let engine = try manifest()
             try verifyT3Bundle(application, expected: engine)
-            let loaded = jobInfo() != nil
+            let loaded = try loadedJobInfo() != nil
             if jobPID() != nil { try requireIdleT3() }
             if !loaded { try requireAvailableT3() }
             if (try? verifyEngine()) == nil {
@@ -1147,6 +1193,9 @@ struct SyncService: Sendable {
                 controlAuthority: try optionalData(at: controlAuthorityFile(for: value["profileId"] as? String)),
                 profileId: value["profileId"] as? String, launchAgent: try optionalData(at: launchAgent), wasLoaded: loaded,
                 t3Settings: plan.settings, proposedT3Settings: plan.proposedSettings)
+            if let agent = recovery.launchAgent, !ownsLaunchAgent(agent) {
+                throw SyncError("此 Mac 的后台服务启动配置已改动。")
+            }
             try put(encode(recovery), at: directoryChange)
             if jobPID() != nil {
                 do { try requireIdleT3() }
@@ -1192,7 +1241,7 @@ struct SyncService: Sendable {
                     }
                     try put(json(old), at: profileFile(home: previous.codexHome))
                 }
-                if let next = plan.proposedSettings { try put(next, at: providerSettings) }
+                if let next = plan.proposedSettings { try putT3File(next, at: providerSettings) }
                 try writeControls(encodeControls(controls, configuration: draftConfig), configuration: draftConfig)
                 let config = try json(value)
                 try put(config, at: configuration)
@@ -1212,7 +1261,10 @@ struct SyncService: Sendable {
     func recoverDirectory(choice: DirectoryRecoveryChoice = .automatic) throws {
         try withServiceLock {
             guard let data = try optionalData(at: directoryChange) else { return }
-            try recoverDirectoryLocked(JSONDecoder().decode(DirectoryRecovery.self, from: data), choice: choice)
+            let recovery = try JSONDecoder().decode(DirectoryRecovery.self, from: data)
+            // The job can still be running here (for example after a crash mid-change); never stop a live chat.
+            if pid(in: try loadedJobInfo()) != nil { try requireIdleT3() }
+            try recoverDirectoryLocked(recovery, choice: choice)
         }
     }
 
@@ -1278,21 +1330,21 @@ struct SyncService: Sendable {
     }
 
     private func recoverDirectoryLocked(_ recovery: DirectoryRecovery, choice: DirectoryRecoveryChoice = .automatic) throws {
-        if let id = recovery.profileId, id.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) == nil {
-            throw SyncError("上次目录配置记录无法验证。")
-        }
+        try validateRecovery(recovery)
         _ = try providerSettingsForRecovery(recovery, current: optionalData(at: providerSettings), choice: choice)
-        if jobInfo() != nil { try unloadJob() }
+        if try loadedJobInfo() != nil { try unloadJob() }
         try requireAvailableT3()
         let current = try optionalData(at: providerSettings)
         let merged = try providerSettingsForRecovery(recovery, current: current, choice: choice)
         try put(recovery.configuration, at: configuration)
         try put(recovery.controlAuthority, at: controlAuthorityFile(for: recovery.profileId))
         try put(recovery.controls, at: controlsFile(for: recovery.profileId))
-        if merged != current { try put(merged, at: providerSettings) }
-        try put(recovery.launchAgent, at: launchAgent)
+        if merged != current { try putT3File(merged, at: providerSettings) }
+        // A launch definition this app does not own is never written back; the current one stays and is not started.
+        let ownsAgent = recovery.launchAgent.map(ownsLaunchAgent) ?? true
+        if ownsAgent { try put(recovery.launchAgent, at: launchAgent) }
         try put(nil, at: directoryChange)
-        if recovery.wasLoaded {
+        if recovery.wasLoaded && ownsAgent {
             do {
                 try bootstrapJob()
                 try waitForServer(after: nil)
@@ -1300,6 +1352,24 @@ struct SyncService: Sendable {
                 try put(encode(recovery), at: directoryChange)
                 throw error
             }
+        }
+    }
+
+    /// The change record sits in a folder the worker can also write, so every file it would restore is checked first.
+    private func validateRecovery(_ recovery: DirectoryRecovery) throws {
+        let invalid = SyncError("上次目录配置记录无法验证。")
+        if let id = recovery.profileId, id.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) == nil { throw invalid }
+        if let data = recovery.configuration {
+            guard let config = try? JSONDecoder().decode(SyncConfiguration.self, from: data),
+                  config.codexHome.hasPrefix("/"), config.codexBinary.hasPrefix("/"), !config.providerInstanceId.isEmpty,
+                  config.profileId.map({ $0 == LocalCodexDirectory.key(config.codexHome) }) ?? true else { throw invalid }
+        }
+        if let data = recovery.controlAuthority {
+            guard let authority = try? JSONDecoder().decode(ControlAuthority.self, from: data),
+                  authority.version == 1, authority.digest == controlsDigest(authority.contents) else { throw invalid }
+        }
+        for data in [recovery.t3Settings, recovery.proposedT3Settings].compactMap({ $0 }) {
+            guard (try? object(data)) != nil else { throw invalid }
         }
     }
 
@@ -1324,10 +1394,19 @@ struct SyncService: Sendable {
                 throw SyncError("本机端口 \(port) 已被使用。请先退出占用该端口的服务。")
             }
         }
-        if fs.fileExists(atPath: stateDB.path),
-           let opened = try? command("/usr/sbin/lsof", ["-t", stateDB.path], timeout: 4),
-           opened.status == 0, !opened.output.isEmpty {
-            throw SyncError("另一项服务正在使用 T3 的本地数据。请先退出该服务。")
+        if fs.fileExists(atPath: stateDB.path) {
+            // Fail closed: a timeout or an unexpected answer counts as "still in use".
+            let opened: CommandResult
+            do { opened = try command("/usr/sbin/lsof", ["-w", "-t", stateDB.path], timeout: 4) }
+            catch { throw SyncError("暂时无法确认 T3 的本地数据是否仍被占用。请稍后再试。") }
+            switch opened.status {
+            case 1 where opened.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                break
+            case 0:
+                throw SyncError("另一项服务正在使用 T3 的本地数据。请先退出该服务。")
+            default:
+                throw SyncError("暂时无法确认 T3 的本地数据是否仍被占用。请稍后再试。")
+            }
         }
     }
 
@@ -1359,7 +1438,7 @@ struct SyncService: Sendable {
                 if health.phase == "verifyingDirectory", health.actualHome == configuration.codexHome { return }
                 if health.phase == "attention", let issue = health.issues.first { throw SyncError(issue.label) }
             }
-            if let error = startupFailureSnapshot() { throw SyncError(error.message) }
+            if let error = startupFailureSnapshot(), !error.isRetrying { throw SyncError(error.message) }
             Thread.sleep(forTimeInterval: 0.4)
         } while SuspendingClock.now < deadline
         throw SyncError("T3 后台未能验证这个会话目录。可以打开日志查看。")
@@ -1460,13 +1539,26 @@ struct SyncService: Sendable {
         try localCount(in: stateDB, sql: sql)
     }
 
+    /// Best-effort probe for status display; a launchctl timeout reads as "not loaded".
     private func jobInfo() -> String? {
-        guard let result = try? command("/bin/launchctl", ["print", job]), result.status == 0 else { return nil }
-        return result.output
+        try? loadedJobInfo()
+    }
+
+    /// `nil` only when launchctl answered that the job is not loaded. A timeout or launch failure throws,
+    /// so destructive steps never act on an unknown job state.
+    private func loadedJobInfo() throws -> String? {
+        let result: CommandResult
+        do { result = try command("/bin/launchctl", ["print", job]) }
+        catch { throw SyncError("暂时无法读取后台服务状态。请稍后再试。") }
+        return result.status == 0 ? result.output : nil
     }
 
     private func jobPID() -> Int32? {
-        jobInfo()?.split(whereSeparator: \.isNewline).lazy.compactMap { line -> Int32? in
+        pid(in: jobInfo())
+    }
+
+    private func pid(in info: String?) -> Int32? {
+        info?.split(whereSeparator: \.isNewline).lazy.compactMap { line -> Int32? in
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard trimmed.hasPrefix("pid = ") else { return nil }
             return Int32(trimmed.dropFirst(6))
@@ -1483,7 +1575,7 @@ struct SyncService: Sendable {
         let child = workerProcess(for: previous)?.workerPID
         try launchctl(["bootout", job])
         let deadline = SuspendingClock.now + .seconds(12)
-        while jobInfo() != nil || [previous, child].compactMap({ $0 }).contains(where: { Darwin.kill($0, 0) == 0 }) {
+        while try loadedJobInfo() != nil || [previous, child].compactMap({ $0 }).contains(where: { Darwin.kill($0, 0) == 0 }) {
             guard SuspendingClock.now < deadline else { throw SyncError("后台服务仍在退出。") }
             Thread.sleep(forTimeInterval: 0.25)
         }
@@ -1515,7 +1607,7 @@ struct SyncService: Sendable {
         let deadline = SuspendingClock.now + .seconds(30)
         repeat {
             if let pid = jobPID(), pid != previous, availableWorkerHealth(for: config, job: pid) != nil { return }
-            if let error = startupFailureSnapshot() { throw SyncError(error.message) }
+            if let error = startupFailureSnapshot(), !error.isRetrying { throw SyncError(error.message) }
             Thread.sleep(forTimeInterval: 0.4)
         } while SuspendingClock.now < deadline
         throw SyncError("同步服务没有在 30 秒内就绪。可以打开日志查看。")
@@ -1557,4 +1649,18 @@ private func command(_ executable: String, _ args: [String], timeout: Double = 1
         throw SyncError("本地操作超时。")
     }
     return CommandResult(status: task.terminationStatus, output: try String(contentsOf: output, encoding: .utf8))
+}
+
+/// Runs blocking work (files, launchctl, sleep loops) on a GCD thread so it never occupies Swift's cooperative pool.
+func blocking<T: Sendable>(_ qos: DispatchQoS.QoSClass = .userInitiated,
+                           _ work: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global(qos: qos).async { continuation.resume(with: Result(catching: work)) }
+    }
+}
+
+func blocking<T: Sendable>(_ qos: DispatchQoS.QoSClass = .userInitiated, _ work: @escaping @Sendable () -> T) async -> T {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global(qos: qos).async { continuation.resume(returning: work()) }
+    }
 }

@@ -15,6 +15,9 @@ struct SyncOperationsView: View {
     @State private var requested = [String: String]()
     @State private var feedback: String?
     @State private var feedbackError = false
+    /// Read failures from refresh; cleared by the next successful read, unlike action feedback.
+    @State private var loadError: String?
+    @State private var submissions = [String: Task<Void, Never>]()
     private let service = SyncService()
 
     init(startingSection: String = "review") {
@@ -66,11 +69,14 @@ struct SyncOperationsView: View {
                 }
                 .frame(height: 325)
             } else {
-                empty(feedback == nil ? "正在读取同步记录" : "暂时无法读取同步记录")
+                empty(loadError == nil ? "正在读取同步记录" : "暂时无法读取同步记录")
                     .frame(height: 325)
             }
             if let feedback {
                 Text(feedback).font(.callout).foregroundStyle(feedbackError ? Color.red : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let loadError {
+                Text(loadError).font(.callout).foregroundStyle(Color.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
@@ -81,6 +87,10 @@ struct SyncOperationsView: View {
         }
         .padding(22)
         .frame(width: 570)
+        .onDisappear {
+            submissions.values.forEach { $0.cancel() }
+            submissions.removeAll()
+        }
         .alert(item: $selectedHistory) { item in
             Alert(
                 title: Text("回补到 \(item.historyDestination ?? "另一端")？"),
@@ -98,7 +108,7 @@ struct SyncOperationsView: View {
             var observedHealth: Int64?
             while !Task.isCancelled {
                 let service = self.service
-                let heartbeat = await Task.detached(priority: .utility) { service.menuHealth()?.updatedAt }.value
+                let heartbeat = await blocking(.utility) { service.menuHealth()?.updatedAt }
                 let awaitingAssignment = details?.assignments.contains { item in
                     requested[item.id].map { $0 != item.requestId } ?? false
                 } ?? false
@@ -249,13 +259,15 @@ struct SyncOperationsView: View {
     private func refresh() async {
         let service = self.service
         do {
-            let next = try await Task.detached(priority: .utility) { try service.operations() }.value
-            guard !Task.isCancelled, details != next else { return }
+            let next = try await blocking(.utility) { try service.operations() }
+            guard !Task.isCancelled else { return }
+            loadError = nil
+            guard details != next else { return }
             if details?.home != next.home || details?.revision != next.revision { requested.removeAll() }
             details = next
         } catch {
-            feedbackError = true
-            feedback = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            loadError = error.localizedDescription
         }
     }
 
@@ -275,14 +287,20 @@ struct SyncOperationsView: View {
 
     private func submit(_ itemId: String, operation: @escaping @Sendable () throws -> String) {
         submitting.insert(itemId)
-        Task {
-            defer { submitting.remove(itemId) }
+        // The request itself always finishes; once the sheet closes the task only skips its UI updates.
+        submissions[itemId] = Task {
+            defer {
+                submitting.remove(itemId)
+                submissions[itemId] = nil
+            }
             do {
-                let id = try await Task.detached(priority: .userInitiated, operation: operation).value
+                let id = try await blocking(.userInitiated, operation)
+                guard !Task.isCancelled else { return }
                 requested[itemId] = id
                 feedback = nil
                 await refresh()
             } catch {
+                guard !Task.isCancelled else { return }
                 feedbackError = true
                 feedback = error.localizedDescription
             }
@@ -367,7 +385,7 @@ private struct InboundImageReviewSheet: View {
         .task {
             do {
                 let item = self.item
-                let data = try await Task.detached(priority: .utility) { try SyncService().inboundImagePreview(item) }.value
+                let data = try await blocking(.utility) { try SyncService().inboundImagePreview(item) }
                 preview = data.flatMap { NSImage(data: $0) }
                 if item.digest != nil && preview == nil { previewError = "暂时无法显示原图，请重新核对。" }
             } catch { previewError = error.localizedDescription }

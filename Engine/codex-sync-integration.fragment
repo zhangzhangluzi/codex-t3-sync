@@ -281,6 +281,9 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	let previousIssueCodes = new Set();
 	let quietRevision = null;
 	let reconcileCount = 0;
+	let passConnectionChecked = false;
+	const issueLoggedAt = new Map();
+	let nextMigrationAt = 0;
 	let publishedHealth = "";
 	let publishedAt = 0;
 	const note = (feature, code, count = 1) => {
@@ -493,14 +496,34 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	`;
 
 	const discardStaleRolloutCheckpoints = gen$1(function* () {
+		// Only a checkpoint whose destination moved invalidates the reader's position. One
+		// written for an unpaired destination is dropped quietly, so it cannot reread forever.
+		const stale = yield* sql`
+			SELECT checkpoint.native_id, (checkpoint.enabled_at <> ${config.enabledAt} OR NOT EXISTS (
+				SELECT 1 FROM orchestration_v2_projection_threads AS thread
+				WHERE thread.thread_id = checkpoint.thread_id AND thread.deleted_at IS NULL
+					AND thread.active_provider_thread_id = checkpoint.binding_id
+			)) AS moved
+			FROM codex_sync_rollout_checkpoints AS checkpoint
+			WHERE checkpoint.codex_home = ${codexHome} AND checkpoint.provider_instance_id = ${providerInstanceId}
+				AND checkpoint.native_id NOT IN (SELECT native_id FROM (${boundRolloutCheckpoints}))
+		`;
+		if (stale.length === 0) return;
 		const discarded = yield* sql`
 			DELETE FROM codex_sync_rollout_checkpoints
 			WHERE codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
+				AND native_id IN ${sql.in(stale.map(({ native_id }) => native_id))}
 				AND native_id NOT IN (SELECT native_id FROM (${boundRolloutCheckpoints}))
 			RETURNING native_id
 		`;
-		for (const { native_id } of discarded) reader.forgetObserved(native_id);
-		if (discarded.length > 0) changesMonitor.wake();
+		const moved = new Set(stale.filter((entry) => entry.moved).map(({ native_id }) => native_id));
+		let forgotten = 0;
+		for (const { native_id } of discarded) {
+			if (!moved.has(native_id)) continue;
+			reader.forgetObserved(native_id);
+			forgotten += 1;
+		}
+		if (forgotten > 0) changesMonitor.wake();
 	}).pipe(catchCause(() => report("Could not discard stale Codex rollout checkpoints")));
 
 	// A provider session update only touches the runtime session projection.
@@ -551,14 +574,17 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	const storeImageTask = (task) => gen$1(function* () {
 		const payload = JSON.stringify(task);
 		if (JSON.stringify(imageTasks.get(task.id)) === payload) return;
-		yield* sql`
+		const written = yield* sql`
 			INSERT INTO codex_sync_inbound_attachments (id, codex_home, provider_instance_id, native_id, thread_id, state, payload_json)
 			VALUES (${task.id}, ${codexHome}, ${providerInstanceId}, ${task.nativeId}, ${task.threadId}, ${task.state}, ${payload})
 			ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id, state=excluded.state, payload_json=excluded.payload_json
 			WHERE codex_sync_inbound_attachments.codex_home=excluded.codex_home
 				AND codex_sync_inbound_attachments.provider_instance_id=excluded.provider_instance_id
 				AND codex_sync_inbound_attachments.native_id=excluded.native_id
+			RETURNING id
 		`;
+		// The durable row belongs to another scope. Keep memory aligned with what was saved.
+		if (written.length === 0) return yield* report("A Codex screenshot record belongs to another connection");
 		rememberImageTask(task);
 	});
 
@@ -873,9 +899,20 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				continue;
 			}
 			if (task.restoreDigest) {
+				// A local write failure keeps the selected file and request for a later retry.
+				const ioFailed = { reason: "imageIO" };
 				const selected = request.imageDigest === task.restoreDigest &&
-					(yield* getSource(() => readSelectedCodexImage(config, request.id, task.restoreDigest)));
-				const captured = selected ? yield* getSource(() => saveCodexImageCapture(config, task.id, task.proof, selected)) : null;
+					(yield* getSource(() => readSelectedCodexImage(config, request.id, task.restoreDigest))
+						.pipe(catchCause(() => succeed(ioFailed))));
+				const captured = selected === ioFailed ? ioFailed : selected
+					? yield* getSource(() => saveCodexImageCapture(config, task.id, task.proof, selected))
+						.pipe(catchCause(() => succeed(ioFailed)))
+					: null;
+				if (captured === ioFailed) {
+					yield* storeImageTask({ ...imageTasks.get(task.id), requestId: request.id, result: "imageIO",
+						retryAt: Date.now() + 10000 });
+					continue;
+				}
 				if (captured?.bytes) {
 					yield* storeImageTask({ ...task, digest: captured.digest, state: "queued", reason: "imageWriting",
 						retryAt: null, attempts: 0, result: "imageSaved", requestId: request.id });
@@ -1325,6 +1362,9 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				const committed = batch.length ? yield* writeImageBatch(threadId, positionEvents, batch) : [];
 				yield* verifyImages(committed.at(-1)?.sequence ?? previousSequence);
 				if (committed.length) yield* changed(ordinary.length > 0 ? "messages" : "images", "toT3", current.thread.title);
+				// One older image-only message is placed per write. Read again before the checkpoint
+				// moves past the others.
+				if (historicalPlan && historical.length > 1 && committed.length > 0) return false;
 				return yield* confirmRollout(threadId, source, anchor,
 					committed.at(-1)?.sequence ?? previousSequence, followup ? null : previousVersion, previousSequence);
 			}
@@ -1484,7 +1524,19 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 						pendingBackgroundTasks: [],
 						updatedAt: at
 					} : null;
-					const eventKey = "codex-sync:move-provider:" + threadId;
+					// The move ID names both providers, so a later migration gets a new event ID. If this move
+					// was already written (the older ID had only the thread), the thread was changed
+					// back afterwards. Keep that choice and do not write the move again.
+					const legacyEventKey = "codex-sync:move-provider:" + threadId;
+					const eventKey = "codex-sync:move-provider:" + previousProviderId + ":" + providerInstanceId + ":" + threadId;
+					const alreadyMoved = (yield* sql`
+						SELECT 1 FROM orchestration_events
+						WHERE event_id = ${eventKey} OR (event_id = ${legacyEventKey} AND (
+							json_extract(payload_json, '$.providerInstanceId') = ${providerInstanceId}
+							OR json_extract(payload_json, '$.activeProviderThreadId') = ${replacement?.id ?? null}))
+						LIMIT 1
+					`).length > 0;
+					if (alreadyMoved) return true;
 					const events = [{
 						id: EventId.make(eventKey),
 						type: "thread.provider-switched",
@@ -1949,7 +2001,10 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		return { threadId: pair.native_id };
 	});
 	setCodexThreadLookup(resolveCodexThread);
-	yield* acquireRelease(succeed(undefined), () => sync(() => setCodexThreadLookup(undefined)));
+	yield* acquireRelease(succeed(undefined), () => sync(() => {
+		setCodexThreadLookup(undefined);
+		codexConnectionScope = null;
+	}));
 
 	const writeAssignment = (target, id, pair, previous, evidence, managed, result, request) => gen$1(function* () {
 		const { state, reason, repairable = false, attempts = 0, retryAfter = null } = result;
@@ -2702,6 +2757,50 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		return { matched, reviews: (yield* openHistoryReviews()).length };
 	});
 
+	// Old terminal records are removed only after their T3 conversation was deleted 30 days ago.
+	// Verified image slots, restore receipts, kept conflicts and pending work stay in place.
+	let nextTerminalPrune = 0;
+	const pruneTerminalRecords = gen$1(function* () {
+		const cutoff = new Date(Date.now() - 30 * 86400000).toISOString();
+		const expiredThreads = sql`
+			SELECT thread_id FROM orchestration_v2_projection_threads
+			WHERE deleted_at IS NOT NULL AND julianday(deleted_at) < julianday(${cutoff})
+		`;
+		const retiredImages = sql`
+			SELECT image.id FROM codex_sync_inbound_attachments AS image
+			WHERE image.codex_home = ${codexHome} AND image.provider_instance_id = ${providerInstanceId}
+				AND image.state = 'retired' AND image.thread_id IN (${expiredThreads})
+				AND NOT EXISTS (
+					SELECT 1 FROM codex_sync_inbound_images AS tally
+					WHERE tally.codex_home = image.codex_home AND tally.provider_instance_id = image.provider_instance_id
+						AND tally.native_id = image.native_id AND (tally.pending_count > 0 OR tally.history_pending <> 0)
+				)
+		`;
+		const removed = yield* sql.withTransaction(gen$1(function* () {
+			yield* sql`DELETE FROM codex_sync_inbound_file_checks WHERE id IN (${retiredImages})`;
+			return yield* sql`
+				DELETE FROM codex_sync_inbound_attachments WHERE id IN (${retiredImages})
+				RETURNING id, native_id
+			`;
+		}));
+		for (const { id, native_id } of removed) {
+			imageTasks.delete(id);
+			imagesByNative.get(native_id)?.delete(id);
+			inboundFileChecks.delete(id);
+		}
+		yield* sql`
+			DELETE FROM codex_sync_reviews
+			WHERE codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
+				AND kind IN ('missingNative','missingT3') AND state = 'closed' AND result = 'historyRestorePresent'
+				AND updated_at < ${Date.now() - 30 * 86400000}
+		`;
+		yield* sql`
+			DELETE FROM codex_sync_project_assignments
+			WHERE codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
+				AND state IN ('verified','kept') AND thread_id IN (${expiredThreads})
+		`;
+	}).pipe(catchCause(() => report("Could not remove old Codex synchronization records")));
+
 	const imageCounts = (records) => {
 		const open = [...imageTasks.values()].filter((task) =>
 			includesNewContent(task.at) && (task.state === "review" || task.state === "queued"));
@@ -2763,6 +2862,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	const pass = gen$1(function* () {
 		const previousQuietRevision = quietRevision;
 		quietRevision = null;
+		passConnectionChecked = false;
 		const change = changesMonitor.take();
 		for (const id of change.ids) if (openImageTasks(id).some(watchesImageHistory)) dirtyImageSources.add(id);
 		try {
@@ -2799,10 +2899,12 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		}
 
 		if (controls.waitingLoginStart) note("connection", "waitingLoginStart");
+		// The request folder is shared. Another connection's requests stay for that connection
+		// and must not keep this one out of its quiet state.
 		const requests = (yield* getSource(() => readCodexReviewRequests(config))).filter((request) =>
-			(imageRequest(request) && includesNewContent(imageTasks.get(request.itemId)?.at)) ||
-			projectRequest(request) || retryTranscriptRequest(request) ||
-			(historyRequest(request) && request.codexHome === codexHome && request.providerInstanceId === providerInstanceId));
+			request.codexHome === codexHome && request.providerInstanceId === providerInstanceId && (
+				(imageRequest(request) && includesNewContent(imageTasks.get(request.itemId)?.at)) ||
+				projectRequest(request) || retryTranscriptRequest(request) || historyRequest(request)));
 		const currentControls = JSON.stringify(controls);
 		if (previousControls !== currentControls) orcaBotChecks.clear();
 		const inboundRequests = requests.filter((request) => imageRequest(request) &&
@@ -2838,13 +2940,20 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		invalidRollouts = foreignRollouts;
 		for (const _ of invalidRollouts) note("messages", "foreignRollout");
 		connectionVerified = true;
+		passConnectionChecked = true;
 		if (codexDirectoryChanging(config)) {
 			codexConnectionScope = null;
 			phase = foreignRollouts.size > 0 ? "attention" : "verifyingDirectory";
 			return;
 		}
 		const revision = database?.version() ?? null;
-		yield* auditInboundFiles(revision);
+		let checksFailed = false;
+		yield* auditInboundFiles(revision).pipe(catchCause(() => {
+			checksFailed = true;
+			inboundFileRevision = undefined;
+			note("messages", "operationFailed");
+			return report("Could not check the synchronized Codex screenshots");
+		}));
 		const requested = new Set(inboundRequests.filter((request) => request.action === "recheckInboundImage")
 			.map((request) => imageTasks.get(request.itemId)?.nativeId).filter(Boolean));
 		for (const request of inboundRequests) {
@@ -2854,7 +2963,11 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				yield* storeImageTask({ ...task, attempts: 0, retryAt: null, state: "queued", reason: "imageWriting" });
 			}
 		}
-		const imageRechecks = controls.paused ? [] : yield* findImageRechecks(contentRecords, requested);
+		const imageRechecks = controls.paused ? [] : yield* findImageRechecks(contentRecords, requested).pipe(catchCause(() => {
+			checksFailed = true;
+			note("messages", "operationFailed");
+			return report("Could not check the pending Codex screenshots").pipe(as([]));
+		}));
 		const projectsDue = controls.projectAdd && !controls.paused && Date.now() >= nextProjectCheck;
 		const botCheckTime = Date.now();
 		const botChecks = controls.paused ? [] : [...contentRecords.values()].filter((source) => {
@@ -2863,10 +2976,22 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				(previous?.root !== source.workspaceRoot || previous.checkAt <= botCheckTime);
 		});
 		// The metadata probe still runs on every tick. Reconcile again as soon as any
-		// source moves, or if the previous pass left work for a retry.
-		if (revision !== null && previousQuietRevision === revision && !newInventory &&
+		// source moves, or if the previous pass left work for a retry. A quiet tick still
+		// checks project folders on their own schedule. The history audit follows the next inventory.
+		let quiet = revision !== null && previousQuietRevision === revision && !newInventory &&
 			candidates.length === 0 && unindexed === 0 && imageRechecks.length === 0 && preparedImagePlans.size === 0 &&
-			foreignRollouts.size === 0 && requests.length === 0 && botChecks.length === 0 && !projectsDue && !historyDue) {
+			foreignRollouts.size === 0 && requests.length === 0 && botChecks.length === 0 && !checksFailed;
+		let projectsChecked = false;
+		if (quiet && projectsDue) {
+			projectsChecked = true;
+			nextProjectCheck = Date.now() + 4000;
+			pendingProjectAlignments = yield* projectPass.pipe(catchCause(() => {
+				note("project", "operationFailed");
+				return report("Could not align local project folders").pipe(as(null));
+			}));
+			quiet = pendingProjectAlignments === 0 && (database?.version() ?? null) === revision;
+		}
+		if (quiet) {
 			pending = { messages: 0, messageChats: 0, archives: 0, deletions: 0, projects: 0, assignments: 0,
 				transcripts: 0, transcriptMessages: 0, transcriptScreenshots: 0, inboundScreenshots: 0, inboundImageReviews: 0 };
 			imageCounts(contentRecords.keys());
@@ -2887,18 +3012,24 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			existingOriginsRecorded = true;
 		}
 		if (migratingProvider) {
-			if (controls.paused || !(yield* migrateProvider(archiveStates))) {
+			const migrationDue = Date.now() >= nextMigrationAt;
+			if (controls.paused || !migrationDue || !(yield* migrateProvider(archiveStates))) {
+				// A blocked conversation is retried on a slower schedule.
+				if (!controls.paused && migrationDue) nextMigrationAt = Date.now() + 15000;
 				note("connection", "waitingMigration");
 				phase = controls.paused ? "paused" : "attention";
 				return;
 			}
 			migratingProvider = false;
 		}
-		yield* registerPairs(archiveStates, records);
+		yield* registerPairs(archiveStates, records).pipe(catchCause(() => {
+			note("messages", "operationFailed");
+			return report("Could not register the paired Codex conversations");
+		}));
 		let pairs = yield* readPairs;
 		codexConnectionScope = { providerInstanceId };
 		if (!controls.projectAdd) pendingProjectAlignments = 0;
-		if (projectsDue) {
+		if (projectsDue && !projectsChecked) {
 			nextProjectCheck = Date.now() + 4000;
 			pendingProjectAlignments = yield* projectPass.pipe(catchCause(() => {
 				note("project", "operationFailed");
@@ -2972,23 +3103,33 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 					inboundRetryAt.delete(plan.source.id);
 					changesMonitor.wake();
 				}
+			}).pipe(ensuring(sync(() => {
 				preparingImages = false;
-			}));
+			}))));
 		}
 		if (!controls.paused) {
-			const removed = yield* sql`
-				SELECT image.id FROM codex_sync_inbound_attachments AS image
-				JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id=image.thread_id
-				WHERE image.codex_home=${codexHome} AND image.provider_instance_id=${providerInstanceId}
-					AND image.state IN ('review','queued') AND thread.deleted_at IS NOT NULL
-			`;
-			for (const { id } of removed) {
-				const task = imageTasks.get(id);
-				if (task && includesNewContent(task.at)) yield* retireImageTask(task);
-			}
+			yield* gen$1(function* () {
+				const removed = yield* sql`
+					SELECT image.id FROM codex_sync_inbound_attachments AS image
+					JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id=image.thread_id
+					WHERE image.codex_home=${codexHome} AND image.provider_instance_id=${providerInstanceId}
+						AND image.state IN ('review','queued') AND thread.deleted_at IS NOT NULL
+				`;
+				for (const { id } of removed) {
+					const task = imageTasks.get(id);
+					if (task && includesNewContent(task.at)) yield* retireImageTask(task);
+				}
+			}).pipe(catchCause(() => report("Could not retire screenshots from deleted conversations")));
 			if (contentStart() === null) yield* discardStaleInboundCaches(present);
+			if (Date.now() >= nextTerminalPrune) {
+				nextTerminalPrune = Date.now() + 6 * 3600000;
+				yield* pruneTerminalRecords;
+			}
 		}
-		yield* processInboundImageRequests(inboundRequests, records);
+		yield* processInboundImageRequests(inboundRequests, records).pipe(catchCause(() => {
+			note("messages", "operationFailed");
+			return report("A Codex screenshot request will retry");
+		}));
 		if (messageScanComplete && foreignRollouts.size === 0) {
 			imageCounts(contentRecords.keys());
 			const scanned = [...contentRecords.keys()].map((id) => inboundChecks.get(id));
@@ -3002,7 +3143,10 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			pending.messages = [...queuedMessages.values()].reduce((total, count) => total + count, 0);
 			pending.messageChats = queuedMessages.size;
 		}
-		yield* registerPairs(archiveStates, records);
+		yield* registerPairs(archiveStates, records).pipe(catchCause(() => {
+			note("messages", "operationFailed");
+			return report("Could not register the paired Codex conversations");
+		}));
 		pairs = yield* readPairs;
 		const assignmentRequests = requests.filter((request) => projectRequest(request) &&
 			request.codexHome === codexHome && request.providerInstanceId === providerInstanceId);
@@ -3086,15 +3230,24 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			transcriptQueue = [];
 			yield* pass.pipe(catchCause(() => {
 				quietRevision = null;
+				phase = "attention";
+				// A later sync step failure does not make the verified Codex folder unsafe.
+				if (passConnectionChecked) {
+					note("messages", "operationFailed");
+					return report("Codex synchronization will retry");
+				}
 				connectionVerified = false;
 				codexConnectionScope = null;
 				note("connection", "nativeReadFailed");
-				phase = "attention";
 				return report("Local Codex history sync will retry");
 			}));
 			const issueCodes = new Set(issues.keys());
+			const issueTime = Date.now();
 			for (const [key, issue] of issues) {
 				if (previousIssueCodes.has(key)) continue;
+				// A flapping issue is logged at most every 10 minutes, so it cannot crowd out applied changes.
+				if (issueTime - (issueLoggedAt.get(key) ?? 0) < 600000) continue;
+				issueLoggedAt.set(key, issueTime);
 				yield* activity(issue.feature, "check", null, "issue:" + issue.code).pipe(catchCause(() => succeed(undefined)));
 			}
 			previousIssueCodes = issueCodes;
