@@ -516,6 +516,14 @@ function t3TranscriptLines(messages, seed = undefined) {
 export async function writeT3TranscriptRollout(config, thread, messages, attachmentsDir, provider, version, id, canApply, restoreRequest) {
   const creation = new Date(thread.created_at).toISOString();
   const rendered = await renderT3TranscriptMessages(messages, attachmentsDir);
+  if (restoreRequest) {
+    // A restore writes the whole conversation at once. A screenshot whose file is gone is named in
+    // the message text instead of holding the restore back; other missing files are named already.
+    for (const message of rendered) {
+      const gone = message.pictures.filter((picture) => picture.url === null).map((picture) => picture.label + '（文件已不在）');
+      if (gone.length > 0) message.text = [message.text, ...gone].filter(Boolean).join('\n\n');
+    }
+  }
   const firstBlocked = rendered.findIndex((message) => !message.text && !message.pictures.some((p) => p.url !== null));
   const ready = firstBlocked === -1 ? rendered : rendered.slice(0, firstBlocked);
   const { lines, users, assistants, images, unavailable } = t3TranscriptLines(ready);
@@ -524,7 +532,6 @@ export async function writeT3TranscriptRollout(config, thread, messages, attachm
     messages: rendered.length - ready.length,
     screenshots: rendered.reduce((total, message) => total + message.pictures.length, 0) - images,
   };
-  if (restoreRequest && (unavailable > 0 || remaining.messages > 0 || remaining.screenshots > 0)) return null;
   const header = JSON.stringify({ timestamp: creation, type: 'session_meta', payload: {
     id, session_id: id, timestamp: creation, cwd: thread.workspace_root,
     runtime_workspace_roots: [thread.workspace_root], originator: 'T3 Code', cli_version: version,

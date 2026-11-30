@@ -2822,6 +2822,9 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		return outcome.state;
 	}));
 
+	// Restores keyed by request ID: temporary screenshot read failures so far, and screenshots left out.
+	const restoreImageRetries = new Map();
+	const restoreSkippedImages = new Map();
 	const restoreHistoryToT3 = (row, source, settings, request) => gen$1(function* () {
 		if (!source?.workspaceRoot) return "historyRestoreSourceChanged";
 		if (!canAssignProject()) return "historyRestorePaused";
@@ -2851,10 +2854,14 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				(binding.nativeThreadRef?.nativeId === source.id ||
 					(live.creation_kind === "transcript" && binding.driver !== "codex")))) return "historyRestoreConflict";
 
-			const additions = missingMessages(messages, current, toEpochMillis, config.enabledAt);
+			const candidates = missingMessages(messages, current, toEpochMillis, config.enabledAt);
 			const index = current?.turnItems.reduce((max, item) => Math.max(max, item.ordinal), 0) ?? 0;
 			const recoverImage = codexHistoryImageRecovery(config, source, messages);
-			for (const message of additions) {
+			// A screenshot that cannot be read (deleted file, damaged or oversized image) does not hold up
+			// the restore: the conversation comes back without it. A temporary read error is retried on a
+			// few later passes first.
+			const skipped = [];
+			for (const message of candidates) {
 				message.attachments = [];
 				for (const part of message.pictures) {
 					const captureId = hashSyncKey(JSON.stringify(["historyRestore", request.id, message.key, part.index]));
@@ -2862,13 +2869,24 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 					captures.push(captureId);
 					const capture = yield* getSource(() => captureCodexInboundImage(config, captureId, proof, part,
 						() => recoverImage(message, part, null), null, message.at));
-					if (!capture.bytes) return "historyRestoreSourceIncomplete";
+					if (!capture.bytes) {
+						const retries = restoreImageRetries.get(request.id) ?? 0;
+						if (capture.reason === "imageIO" && retries < 3) {
+							restoreImageRetries.set(request.id, retries + 1);
+							return "historyRestoreImageRetry";
+						}
+						skipped.push({ message, part });
+						continue;
+					}
 					const attachment = yield* getSource(() => allocateInboundAttachment(capture, threadId,
 						threadId + ":codex-sync:" + message.key, part.index));
 					if (!attachment) return "historyRestoreReadback";
 					message.attachments.push(attachment);
 				}
 			}
+			// A message that was only screenshots, none of them readable, is left out.
+			const additions = candidates.filter((message) => message.text.trim() || message.attachments.length > 0);
+			if (!current && !additions.some((message) => message.role === "user")) return "historyRestoreSourceIncomplete";
 			if (!canAssignProject()) return "historyRestorePaused";
 			const present = yield* getSource(() => reader.requireLocalThread(source.id));
 			if (present.path !== source.rollout) return "historyRestoreSourceChanged";
@@ -2896,6 +2914,16 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				const committed = yield* eventSink.write({ unlessNativeThreadOwned: providerThread, events: [...restored, ...events] });
 				if (!committed.length) return "historyRestoreConflict";
 			}
+			// The screenshot pass would list a left-out screenshot under 待核对. Retire its slot instead.
+			for (const { message, part } of skipped) {
+				const id = codexInboundImageId(config, source.id, message.key, part.index);
+				const prior = imageTasks.get(id);
+				if (!prior || prior.state === "review" || prior.state === "queued") {
+					yield* retireImageTask({ id, nativeId: source.id, threadId: row.thread_id });
+				}
+			}
+			restoreImageRetries.delete(request.id);
+			if (skipped.length > 0) restoreSkippedImages.set(request.id, skipped.length);
 			const restored = yield* projections.getThreadRecords(threadId, ["messages"]);
 			return restored.thread.deletedAt === null && Boolean(restored.thread.archivedAt) === source.archived &&
 				additions.every((message) => restored.messages.some((item) =>
@@ -2992,10 +3020,17 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 						yield* saveDeletionState(pair, null, null);
 						yield* closeHistoryReviews(pair, restoreResult);
 						matched += 1;
-						if (restoreResult === "historyRestored") yield* changed("history", "toT3", source.name ?? pair.title, restoreResult);
+						if (restoreResult === "historyRestored") yield* changed("history", "toT3", source.name ?? pair.title,
+							restoreSkippedImages.delete(request.id) ? "historyRestoredWithoutImages" : restoreResult);
 						continue;
 					}
-					if (restoreResult === "historyRestoreWaitingCleanup" || restoreResult === "historyRestoreReadback") defer(pair);
+					// Waiting on T3 or Codex, a paused sync or a moved file: try again on a later pass.
+					if (restoreResult === "historyRestoreWaitingCleanup" || restoreResult === "historyRestoreReadback" ||
+						restoreResult === "historyRestoreImageRetry" || restoreResult === "historyRestorePaused" ||
+						restoreResult === "historyRestoreSourceChanged") {
+						defer(pair);
+						continue;
+					}
 				} else {
 					if (controls.paused || codexDeletions >= 10) { defer(pair); continue; }
 					codexDeletions += 1;
@@ -3077,6 +3112,8 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			} else {
 				result = yield* restoreHistoryToT3(pair, source, settings, request).pipe(catchCause(() => succeed("historyRestoreReadback")));
 			}
+			// A temporary screenshot read error is retried while the request stays queued.
+			if (result === "historyRestoreImageRetry") continue;
 			if (result === "historyRestoreIndexing" && nowMs - request.createdAt < 90000) continue;
 			if (result === "historyRestoreIndexing") result = "historyRestoreReadback";
 			const closed = result === "historyRestored" || result === "historyRestorePresent";
@@ -3085,7 +3122,8 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			if (closed && item.kind === "missingT3") yield* saveDeletionState(pair, null, null);
 			if (result === "historyRestored") {
 				if (!(source && pair.t3_id && pair.deleted_at === null)) matched += 1;
-				yield* changed("history", item.kind === "missingNative" ? "toCodex" : "toT3", item.title, result);
+				yield* changed("history", item.kind === "missingNative" ? "toCodex" : "toT3", item.title,
+					restoreSkippedImages.delete(request.id) ? "historyRestoredWithoutImages" : result);
 			}
 		}
 		return { matched, reviews: (yield* openHistoryReviews()).length, waiting };

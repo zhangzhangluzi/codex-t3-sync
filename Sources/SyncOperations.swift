@@ -297,6 +297,8 @@ private func syncResultLabel(_ code: String) -> String {
     case "historyRestorePaused": "请恢复同步后再回补"
     case "historyRestoreBusy": "会话仍在写入，稍后可以重试"
     case "historyRestoreWaitingCleanup": "等待 T3 完成原会话的附件清理"
+    case "historyRestoredWithoutImages": "会话已恢复，读不到的截图已跳过"
+    case "historyRestoreImageRetry": "截图暂时读不到，稍后自动重试"
     case "sourceRestored": "已找到原会话"
     case "folderRestored": "项目文件夹已可访问"
     case "kept": "已保留现有副本"
