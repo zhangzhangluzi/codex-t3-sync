@@ -1,49 +1,27 @@
 import Foundation
 
+struct NewProjectTrust: Codable, Equatable, Sendable {
+    let root: String
+    let rootIdentity: String
+    let afterSequence: Int
+}
+
 struct SyncControls: Codable, Equatable, Sendable {
     var version = 1
     var paused: Bool
-    var archiveToT3: Bool
-    var archiveToCodex: Bool
-    var deleteToT3: Bool
-    var deleteToCodex: Bool
-    var deleteImportedSource: Bool?
-    var deleteImportedAfter: String?
     var projectAdd: Bool
-    var projectRemove: Bool
     var nativeProjectAdd: Bool?
-    var nativeProjectRemove: Bool?
-    var autoTrust: Bool
     var projectRoot: String?
-    var trustRoot: String?
-    var codexDeleteAfter: String?
-    var codexDeletionEpoch: String?
-    var t3DeleteAfter: Int
     var projectAddAfter: Int
-    var projectRemoveAfter: Int
     var retainedProjects: [Int]?
+    var conversationSyncFrom: Int64?
+    var newProjectTrust: NewProjectTrust?
 
     init(configuration: SyncConfiguration) {
         paused = false
-        archiveToT3 = configuration.syncArchiveState == true
-        archiveToCodex = archiveToT3 && configuration.syncArchiveBackToCodex == true
-        deleteToT3 = configuration.deleteFromEventId != nil
-        deleteToCodex = configuration.syncDeleteBackToCodex == true
-        deleteImportedSource = nil
-        deleteImportedAfter = nil
         projectAdd = configuration.projectSyncFromSequence != nil
-        projectRemove = configuration.projectRemovalSyncFromSequence != nil
-        nativeProjectAdd = nil
-        nativeProjectRemove = nil
-        autoTrust = configuration.trustNewT3ProjectsRoot != nil
         projectRoot = configuration.t3NewProjectsRoot
-        trustRoot = configuration.trustNewT3ProjectsRoot
-        codexDeleteAfter = configuration.deleteFromEventId
-        codexDeletionEpoch = nil
-        t3DeleteAfter = 0
         projectAddAfter = configuration.projectSyncFromSequence ?? 0
-        projectRemoveAfter = configuration.projectRemovalSyncFromSequence ?? 0
-        retainedProjects = nil
     }
 }
 
@@ -55,12 +33,11 @@ struct SyncIssue: Codable, Equatable, Identifiable, Sendable {
 
     var isWaiting: Bool {
         switch code {
-        case "writerBusy", "threadBusy", "waitingCodexQuit", "waitingProjectRegistration",
+        case "writerBusy", "threadBusy", "waitingProjectRegistration", "waitingProjectTrust",
              "projectChatWaitingForRegistration", "projectChatBusy", "projectChatPaused", "projectChatAwaitingFirstMessage",
              "transcriptBusy", "transcriptPaused", "transcriptWriterBusy", "transcriptWaitingScreenshot",
              "transcriptChecking", "transcriptWaitingForCodexList", "transcriptChanged", "inboundImagesPending", "checkingInboundImages", "waitingCodexIndex",
-             "waitingNativeIndex", "checkingDeletionHistory",
-             "waitingArchiveState", "waitingMigration", "pausedPending", "waitingLoginStart":
+             "waitingMigration", "pausedPending", "waitingLoginStart":
             true
         default:
             false
@@ -73,7 +50,6 @@ struct SyncIssue: Codable, Equatable, Identifiable, Sendable {
         case "directoryUnavailable": "绑定的 Codex 会话目录已更换或无法访问"
         case "directoryConversationConflict": "这个会话 ID 已被另一份目录使用，待核对"
         case "foreignRollout": "检测到会话文件位于绑定目录之外"
-        case "inactiveDeletionReview": "有删除记录待核对"
         case "waitingLoginStart": "等待本次登录手动开始同步"
         case "providerUnavailable": "普通 Codex 连接未启用或不可用"
         case "nativeReadFailed": "暂时无法完成 Codex 会话检查"
@@ -85,10 +61,9 @@ struct SyncIssue: Codable, Equatable, Identifiable, Sendable {
         case "writerBusy": "\(featureName)等待 Codex 结束写入"
         case "threadBusy": "对话消息等待 T3 完成当前回复"
         case "missingConversationFolder": "对话的工作文件夹暂不可访问"
-        case "waitingCodexQuit": "项目移除等待 Codex 退出"
-        case "waitingProjectRegistration": "新项目等待 Codex 添加或确认信任"
-        case "waitingProjectRemoval": "项目移除等待重试"
-        case "projectFolderConflict": "同一文件夹对应多个 Codex 项目，需先核对"
+        case "waitingProjectRegistration": "等待核对刚登记的项目"
+        case "waitingProjectTrust": "新项目的目录信任等待核对"
+        case "projectFolderConflict": "同一文件夹对应多个项目，需先核对"
         case "projectRegistrationChanged": "Codex 项目的绑定已变化，需先核对"
         case "projectChatWaitingForRegistration": "对话等待 Codex 完成项目登记"
         case "projectChatFolderMismatch": "对话的工作文件夹与配对项目不匹配"
@@ -118,15 +93,7 @@ struct SyncIssue: Codable, Equatable, Identifiable, Sendable {
         case "transcriptFormatUnsupported": "当前 Codex 历史格式无法安全追加"
         case "bindingChanged": "配对已变化，请重新检查"
         case "missingProjectFolder": "项目文件夹暂不可访问"
-        case "waitingNativeIndex": "删除等待 Codex 确认会话状态"
         case "unmatchedChat": "已配对会话需要核对"
-        case "checkingDeletionHistory": "正在检查删除记录"
-        case "deletionEventGap": "删除监听记录有断档，相关会话待核对"
-        case "deletionWatcher": "删除监听等待重试"
-        case "deletionCheckpoint": "保存删除同步进度失败，等待重试"
-        case "archiveCheckpoint": "归档检查点需要检查"
-        case "archiveNeedsReview": "两端归档状态需要核对"
-        case "waitingArchiveState": "等待 Codex 确认归档状态"
         case "waitingMigration": "已有对话配对等待验证"
         case "pausedPending": "\(featureName)等待恢复同步"
         default: "\(featureName)同步失败，等待重试"
@@ -135,9 +102,7 @@ struct SyncIssue: Codable, Equatable, Identifiable, Sendable {
 
     private var featureName: String {
         switch feature {
-        case "archive": "归档或恢复"
-        case "delete": "永久删除"
-        case "project": "项目变更"
+        case "project": "项目对齐"
         case "assignment": "项目归属"
         case "transcript": "其他提供方对话同步"
         case "messages": "对话消息"
@@ -149,8 +114,6 @@ struct SyncIssue: Codable, Equatable, Identifiable, Sendable {
 struct SyncPending: Codable, Equatable, Sendable {
     let messages: Int?
     let messageChats: Int?
-    let archives: Int?
-    let deletions: Int?
     let projects: Int?
     let assignments: Int?
     let transcripts: Int?
@@ -160,8 +123,8 @@ struct SyncPending: Codable, Equatable, Sendable {
     let inboundImageReviews: Int?
 
     var total: Int? {
-        guard let messages, let archives, let deletions, let projects, let assignments else { return nil }
-        return messages + archives + deletions + projects + assignments + (transcripts ?? 0) + (inboundScreenshots ?? 0)
+        guard let messages, let projects, let assignments else { return nil }
+        return messages + projects + assignments + (transcripts ?? 0) + (inboundScreenshots ?? 0)
     }
 }
 
@@ -175,7 +138,6 @@ struct SyncHealth: Codable, Sendable {
     let codexHome: String
     let actualHome: String?
     let pairedChats: Int
-    let waitingDeletes: Int
     let pending: SyncPending?
     let lastCheckAt: Int64?
     let lastFullScanAt: Int64?

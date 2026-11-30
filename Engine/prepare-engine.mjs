@@ -62,8 +62,7 @@ for (const [name, expected] of Object.entries(manifest.files)) {
   await copyFile(join(name.startsWith('runtime/') ? join(source, 'Patches') : source, name), file);
   if (await digest(file) !== expected) throw new Error('同步组件校验失败。');
 }
-for (const name of ['codex-sync-file-events', 'codex-sync-file-events.c']) {
-  await copyFile(join(source, name), join(destination, name));
-}
-if (await digest(join(destination, 'codex-sync-file-events')) !== manifest.watcherSHA256) throw new Error('文件监听组件校验失败。');
+const helper = 'codex-sync-native';
+await copyFile(join(source, helper), join(destination, helper));
+if (await digest(join(destination, helper)) !== manifest.nativeHelperSHA256) throw new Error('同步组件校验失败。');
 await copyFile(join(source, 'manifest.json'), join(destination, 'runtime-manifest.json'));

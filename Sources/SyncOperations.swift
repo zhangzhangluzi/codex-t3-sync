@@ -59,7 +59,7 @@ struct SyncReview: Codable, Equatable, Identifiable, Sendable {
 }
 
 enum SyncReviewAction: String, Codable, Sendable {
-    case recheck, keep, handled, delete, checkProject, repairProject, keepProject, retryTranscript, archivePreferT3, archivePreferCodex
+    case checkProject, repairProject, keepProject, retryTranscript
     case recheckInboundImage, repairInboundImage
 
     var isInboundImage: Bool { self == .recheckInboundImage || self == .repairInboundImage }
@@ -275,12 +275,7 @@ private func syncResultLabel(_ code: String) -> String {
 
 struct SyncPortableSettings: Codable, Sendable {
     let format: Int
-    let archiveToT3: Bool
-    let archiveToCodex: Bool
-    let deleteToT3: Bool
-    let deleteToCodex: Bool
     let projectAdd: Bool
-    let projectRemove: Bool
     let projectFolderHint: String?
     let syncAtLogin: Bool?
     let notifyOnFailure: Bool?
@@ -288,12 +283,7 @@ struct SyncPortableSettings: Codable, Sendable {
 
     init(controls: SyncControls, preferences: SyncPreferences, opensAtLogin: Bool?) {
         format = 1
-        archiveToT3 = controls.archiveToT3
-        archiveToCodex = controls.archiveToCodex
-        deleteToT3 = controls.deleteToT3
-        deleteToCodex = controls.deleteToCodex
         projectAdd = controls.projectAdd
-        projectRemove = controls.projectRemove
         projectFolderHint = controls.projectRoot.map { URL(fileURLWithPath: $0).lastPathComponent }
         syncAtLogin = preferences.syncAtLogin
         notifyOnFailure = preferences.notifyOnFailure

@@ -63,13 +63,14 @@ def prepare(directory):
                 entries = entries['files'][part]
             extract(bundle, size, 8 + prefix[1], path, entries, runtime, unpacked)
 
-    for name in ('apply-sync.py', 'codex-sync-source.mjs', 'codex-sync-integration.fragment', 'codex-sync-offline.fragment',
-                 'codex-sync-file-events.c', 'codex-sync-file-events'):
+    for name in ('apply-sync.py', 'codex-sync-source.mjs', 'codex-sync-integration.fragment', 'codex-sync-offline.fragment', 'codex-sync-native'):
         shutil.copy2(engine / name, directory / name)
     subprocess.run([sys.executable, str(directory / 'apply-sync.py'), str(application)], check=True)
     for name, expected in manifest['files'].items():
         if hashlib.sha256((directory / name).read_bytes()).hexdigest() != expected:
             raise ValueError('The prepared sync component failed verification')
+    if hashlib.sha256((directory / 'codex-sync-native').read_bytes()).hexdigest() != manifest['nativeHelperSHA256']:
+        raise ValueError('The prepared native helper failed verification')
 
 
 if __name__ == '__main__':

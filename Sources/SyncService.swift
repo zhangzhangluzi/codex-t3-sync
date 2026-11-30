@@ -34,7 +34,16 @@ struct EngineManifest: Codable, Equatable {
     let supervisedSync: Bool?
     let verifiedControls: Bool?
     let files: [String: String]
-    let watcherSHA256: String
+    let nativeHelperSHA256: String?
+    let watcherSHA256: String?
+
+    var helperFilename: String {
+        nativeHelperSHA256 == nil ? "codex-sync-file-events" : "codex-sync-native"
+    }
+
+    var helperDigest: String? {
+        nativeHelperSHA256 ?? watcherSHA256
+    }
 }
 
 struct WorkerValidation: Encodable {
@@ -89,13 +98,7 @@ struct SyncStatus: Encodable, Sendable {
     let observerExpired: Bool
     let reachable: Bool
     let pairedProjects: Int?
-    let pendingProjectRemovals: Int?
-    let archiveSync: Bool
-    let archiveBothWays: Bool
-    let deleteFromCodex: Bool
-    let deleteToCodex: Bool
     let projectAdd: Bool
-    let projectRemove: Bool
     var health: SyncHealth?
     var healthExpired: Bool
     let controls: SyncControls?
@@ -122,7 +125,7 @@ struct SyncService: Sendable {
     static let installedT3 = URL(fileURLWithPath: "/Applications/T3 Code (Beta).app")
     static let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
     private static let runtimeFiles = ["apply-sync.py", "codex-sync-source.mjs", "codex-sync-integration.fragment",
-                                       "codex-sync-file-events.c", "codex-sync-file-events", "runtime", "runtime-manifest.json"]
+                                       "runtime", "runtime-manifest.json"]
 
     let home: URL
     let payload: URL
@@ -207,7 +210,7 @@ struct SyncService: Sendable {
         let installedEngine = fs.fileExists(atPath: runtimeManifest.path) ? try? engineManifest(at: support) : nil
         let engine = installedEngine ?? packaged
         let enginePresent = engine.files.keys.allSatisfy { fs.fileExists(atPath: support.appendingPathComponent($0).path) }
-            && fs.isExecutableFile(atPath: support.appendingPathComponent("codex-sync-file-events").path)
+            && fs.isExecutableFile(atPath: support.appendingPathComponent(engine.helperFilename).path)
             && fs.fileExists(atPath: support.appendingPathComponent("runtime/apps/server/dist/bin.mjs").path)
         let backgroundRegistered = fs.fileExists(atPath: launchAgent.path)
         let agent = (try? optionalData(at: launchAgent)).flatMap {
@@ -232,10 +235,6 @@ struct SyncService: Sendable {
             let age = Date().timeIntervalSince1970 - Double($0.updatedAt) / 1000
             return !(0...35).contains(age)
         } ?? false))
-        let pending = controls.flatMap { controls -> Int? in
-            guard controls.projectRemove, let config else { return nil }
-            return try? projectWork(config: config, controls: controls, removalsOnly: true).count
-        }
         return SyncStatus(
             configured: config != nil,
             enginePresent: enginePresent,
@@ -255,13 +254,7 @@ struct SyncService: Sendable {
                 JOIN projection_projects AS project ON project.project_id = binding.t3_project_id
                 WHERE binding.codex_home = ? AND binding.codex_project_id IS NOT NULL AND project.deleted_at IS NULL
                 """, argument: config?.codexHome),
-            pendingProjectRemovals: pending,
-            archiveSync: controls?.archiveToT3 == true,
-            archiveBothWays: controls?.archiveToT3 == true && controls?.archiveToCodex == true,
-            deleteFromCodex: controls?.deleteToT3 == true,
-            deleteToCodex: controls?.deleteToCodex == true,
             projectAdd: controls?.projectAdd == true,
-            projectRemove: controls?.projectRemove == true,
             health: observerExpired || (reachable && !healthExpired) ? snapshot : nil,
             healthExpired: healthExpired,
             controls: controls,
@@ -331,11 +324,9 @@ struct SyncService: Sendable {
         var value = try JSONDecoder().decode(SyncControls.self, from: data)
         guard value.version == 1 else { throw SyncError("同步设置版本需要检查。") }
         if configuration.codexDesktopApplication == nil {
-            value.projectAdd = value.nativeProjectAdd ?? false
-            value.projectRemove = value.nativeProjectRemove ?? false
+            value.projectAdd = value.nativeProjectAdd ?? value.projectAdd
         }
         value.nativeProjectAdd = nil
-        value.nativeProjectRemove = nil
         return value
     }
 
@@ -349,7 +340,7 @@ struct SyncService: Sendable {
                 value.codexHome == configuration.codexHome && value.providerInstanceId == configuration.providerInstanceId &&
                 value.copyObserveAfter.range(of: #"^[1-9]\d{0,19}$"#, options: .regularExpression) != nil ? value : nil
         }
-        let observation = try matching?.copyObserveAfter ?? fileEventCheckpoint()
+        let observation = matching?.copyObserveAfter ?? "1"
         let authority = ControlAuthority(version: 1, revision: (matching?.revision ?? 0) + 1, codexHome: configuration.codexHome,
             providerInstanceId: configuration.providerInstanceId, configurationRevision: configuration.configurationRevision,
             directoryIdentity: configuration.directoryIdentity, digest: controlsDigest(data), contents: data,
@@ -393,13 +384,7 @@ struct SyncService: Sendable {
             }
             var safe = SyncControls(configuration: config)
             safe.paused = true
-            safe.deleteToCodex = false
-            safe.deleteToT3 = false
-            safe.codexDeleteAfter = nil
-            safe.autoTrust = false
-            safe.trustRoot = nil
             safe.projectAdd = false
-            safe.projectRemove = false
             try writeControls(encodeControls(safe, configuration: config), configuration: config)
             return false
         }
@@ -408,16 +393,18 @@ struct SyncService: Sendable {
     private func encodeControls(_ controls: SyncControls, configuration: SyncConfiguration) throws -> Data {
         var stored = controls
         if configuration.codexDesktopApplication == nil {
-            // Older components continue to synchronize conversations if restored.
             stored.nativeProjectAdd = controls.projectAdd
-            stored.nativeProjectRemove = controls.projectRemove
             stored.projectAdd = false
-            stored.projectRemove = false
-        } else {
-            stored.nativeProjectAdd = nil
-            stored.nativeProjectRemove = nil
         }
-        return try encode(stored)
+        var value = try object(encode(stored))
+        // Older releases can still open the same settings with the retired actions disabled.
+        for key in ["archiveToT3", "archiveToCodex", "deleteToT3", "deleteToCodex",
+                    "deleteImportedSource", "projectRemove", "nativeProjectRemove", "autoTrust"] {
+            value[key] = false
+        }
+        value["t3DeleteAfter"] = 0
+        value["projectRemoveAfter"] = 0
+        return try json(value)
     }
 
     func saveControls(_ draft: SyncControls) throws {
@@ -427,43 +414,65 @@ struct SyncService: Sendable {
             let previous = try readControls(configuration: config)
             var next = draft
             next.version = previous.version
-            next.codexDeleteAfter = previous.codexDeleteAfter
-            next.codexDeletionEpoch = previous.codexDeletionEpoch
-            next.deleteImportedAfter = previous.deleteImportedAfter
-            next.t3DeleteAfter = previous.t3DeleteAfter
             next.projectAddAfter = previous.projectAddAfter
-            next.projectRemoveAfter = previous.projectRemoveAfter
             next.retainedProjects = previous.retainedProjects
+            next.conversationSyncFrom = previous.conversationSyncFrom
+            next.newProjectTrust = previous.newProjectTrust
             if next.projectRoot != previous.projectRoot, let folder = next.projectRoot {
-                let canonical = URL(fileURLWithPath: folder).resolvingSymlinksInPath()
-                var directory: ObjCBool = false
-                guard fs.fileExists(atPath: canonical.path, isDirectory: &directory), directory.boolValue,
-                      fs.isWritableFile(atPath: canonical.path) else {
-                    throw SyncError("请选择一个可写的本地项目文件夹。")
-                }
-                next.projectRoot = canonical.path
-            }
-            if next.autoTrust != previous.autoTrust || next.projectRoot != previous.projectRoot {
-                next.trustRoot = next.autoTrust ? next.projectRoot : nil
-            }
-            if next.deleteToT3 && !previous.deleteToT3 {
-                next.codexDeleteAfter = try fileEventCheckpoint()
-                next.codexDeletionEpoch = UUID().uuidString
-            }
-            if next.deleteToCodex && !previous.deleteToCodex {
-                next.t3DeleteAfter = try count("SELECT coalesce(max(sequence), 0) FROM orchestration_events")
-            }
-            if next.deleteImportedSource == true && previous.deleteImportedSource != true {
-                next.deleteImportedAfter = try fileEventCheckpoint()
+                next.projectRoot = try canonicalProjectRoot(folder)
             }
             if next.projectAdd && !previous.projectAdd {
                 next.projectAddAfter = try count("SELECT coalesce(max(sequence), 0) FROM orchestration_events")
             }
-            if next.projectRemove && !previous.projectRemove {
-                next.projectRemoveAfter = try count("SELECT coalesce(max(sequence), 0) FROM orchestration_events")
-            }
             try writeControls(encodeControls(next, configuration: config), configuration: config)
         }
+    }
+
+    func configureProjectSync(root: String) throws {
+        try withServiceLock {
+            let config = try settings()
+            guard !fs.fileExists(atPath: directoryChange.path) else { throw SyncError("请先恢复上次目录配置。") }
+            guard jobInfo() == nil else { throw SyncError("请先停用后台，再设置新对话的开始时间。") }
+            var controls = try readControls(configuration: config)
+            controls.projectRoot = try canonicalProjectRoot(root)
+            if controls.conversationSyncFrom == nil {
+                controls.conversationSyncFrom = Int64(Date().timeIntervalSince1970) * 1000
+                controls.projectAddAfter = try count("SELECT coalesce(max(sequence), 0) FROM orchestration_events")
+                controls.retainedProjects = nil
+            }
+            controls.projectAdd = true
+            controls.paused = false
+            try writeControls(encodeControls(controls, configuration: config), configuration: config)
+        }
+    }
+
+    func enableNewT3ProjectTrust(in path: String) throws {
+        try withServiceLock {
+            let config = try settings()
+            guard !fs.fileExists(atPath: directoryChange.path) else { throw SyncError("请先恢复上次目录配置。") }
+            var controls = try readControls(configuration: config)
+            let root = try canonicalProjectRoot(path)
+            guard root == controls.projectRoot else { throw SyncError("请选择当前设定的 T3 新项目文件夹。") }
+            var attributes = stat()
+            guard lstat(root, &attributes) == 0, (attributes.st_mode & S_IFMT) == S_IFDIR else {
+                throw SyncError("无法核对 T3 新项目文件夹。")
+            }
+            let identity = "\(attributes.st_dev):\(attributes.st_ino)"
+            if let trust = controls.newProjectTrust, trust.root == root, trust.rootIdentity == identity { return }
+            let latestSequence = try count("SELECT coalesce(max(sequence), 0) FROM orchestration_events")
+            controls.newProjectTrust = NewProjectTrust(root: root, rootIdentity: identity, afterSequence: latestSequence)
+            try writeControls(encodeControls(controls, configuration: config), configuration: config)
+        }
+    }
+
+    private func canonicalProjectRoot(_ path: String) throws -> String {
+        let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        var directory: ObjCBool = false
+        guard path.hasPrefix("/"), fs.fileExists(atPath: canonical.path, isDirectory: &directory), directory.boolValue,
+              fs.isWritableFile(atPath: canonical.path) else {
+            throw SyncError("请选择一个可写的本地项目文件夹。")
+        }
+        return canonical.path
     }
 
     func preferences() throws -> SyncPreferences {
@@ -523,7 +532,7 @@ struct SyncService: Sendable {
         let arguments = [config.codexHome, config.providerInstanceId]
         let reviews = try localRows(in: stateDB, sql: """
             SELECT id, kind, title, created_at, result, request_id FROM codex_sync_reviews
-            WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state = 'open' ORDER BY created_at, id
+            WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state = 'open' AND kind = 'directoryConflict' ORDER BY created_at, id
             """, arguments: arguments) {
                 SyncReview(id: sqliteString($0, 0) ?? "", kind: sqliteString($0, 1) ?? "",
                            title: sqliteString($0, 2), occurredAt: sqlite3_column_int64($0, 3),
@@ -531,7 +540,7 @@ struct SyncService: Sendable {
             }
         let activity = try localRows(in: stateDB, sql: """
             SELECT id, kind, direction, title, occurred_at, result FROM codex_sync_activity
-            WHERE codex_home = ?1 AND provider_instance_id = ?2 ORDER BY id DESC LIMIT 200
+            WHERE codex_home = ?1 AND provider_instance_id = ?2 AND kind NOT IN ('archive', 'delete') ORDER BY id DESC LIMIT 200
             """, arguments: arguments) {
                 SyncActivity(id: sqlite3_column_int64($0, 0), kind: sqliteString($0, 1) ?? "",
                              direction: sqliteString($0, 2) ?? "", title: sqliteString($0, 3),
@@ -568,16 +577,6 @@ struct SyncService: Sendable {
         return SyncOperationDetails(home: config.codexHome, revision: config.configurationRevision, reviews: reviews,
                                     activity: activity, assignments: assignments, assignmentAudit: health?.assignmentAudit,
                                     transcriptQueue: health?.transcriptQueue ?? [], inboundImages: images)
-    }
-
-    func requestReview(_ item: SyncReview, action: SyncReviewAction, home: String, revision: String?) throws -> String {
-        guard !action.isProjectAssignment, !action.isInboundImage, action != .retryTranscript, action != .delete || item.isDeletion else {
-            throw SyncError("这条记录需要重新核对。")
-        }
-        if [.archivePreferT3, .archivePreferCodex].contains(action), item.kind != "archiveConflict" {
-            throw SyncError("这条记录需要重新核对。")
-        }
-        return try enqueueReview(item.id, action: action, evidence: nil, home: home, revision: revision)
     }
 
     func requestAssignment(_ item: SyncProjectAssignment, action: SyncReviewAction, home: String, revision: String?) throws -> String {
@@ -680,24 +679,19 @@ struct SyncService: Sendable {
         try encode(settings).write(to: file, options: [.atomic])
     }
 
-    private func projectWork(config: SyncConfiguration, controls: SyncControls, removalsOnly: Bool = false) throws -> [Int] {
-        guard controls.projectAdd || controls.projectRemove else { return [] }
+    private func projectWork(config: SyncConfiguration, controls: SyncControls) throws -> [Int] {
+        guard controls.projectAdd else { return [] }
         let retained = String(decoding: try encode(controls.retainedProjects ?? []), as: UTF8.self)
         return try localRows(in: stateDB, sql: """
             SELECT DISTINCT event.sequence FROM orchestration_events AS event
             JOIN projection_projects AS project ON project.project_id = event.stream_id
             LEFT JOIN codex_sync_project_bindings AS binding ON binding.t3_project_id = project.project_id AND binding.codex_home = ?1
-            LEFT JOIN codex_sync_project_removals AS receipt ON receipt.event_sequence = event.sequence AND receipt.codex_home = ?1
-            WHERE event.aggregate_kind = 'project' AND event.actor_kind = 'client' AND (
-                (?3 = '1' AND (event.sequence > ?4 OR event.sequence IN (SELECT value FROM json_each(?2)))
-                    AND event.event_type = 'project.created' AND project.deleted_at IS NULL AND binding.codex_project_id IS NULL
-                    AND event.command_id NOT LIKE 'codex-sync:project:%' AND event.command_id NOT LIKE 'scratch-project:%')
-                OR (?5 = '1' AND (event.sequence > ?6 OR event.sequence IN (SELECT value FROM json_each(?2)))
-                    AND event.event_type = 'project.deleted' AND project.deleted_at IS NOT NULL
-                    AND receipt.event_sequence IS NULL AND (binding.codex_project_id IS NOT NULL OR binding.requested_at IS NOT NULL))
-            ) ORDER BY event.sequence
-            """, arguments: [config.codexHome, retained, controls.projectAdd && !removalsOnly ? "1" : "0",
-                             String(controls.projectAddAfter), controls.projectRemove ? "1" : "0", String(controls.projectRemoveAfter)]) {
+            WHERE event.aggregate_kind = 'project' AND event.actor_kind = 'client'
+                AND (event.sequence > ?3 OR event.sequence IN (SELECT value FROM json_each(?2)))
+                AND event.event_type = 'project.created' AND project.deleted_at IS NULL AND binding.codex_project_id IS NULL
+                AND event.command_id NOT LIKE 'codex-sync:project:%' AND event.command_id NOT LIKE 'scratch-project:%'
+            ORDER BY event.sequence
+            """, arguments: [config.codexHome, retained, String(controls.projectAddAfter)]) {
                 Int(sqlite3_column_int64($0, 0))
             }
     }
@@ -710,10 +704,11 @@ struct SyncService: Sendable {
             let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             guard actual == expectedHash else { throw SyncError("同步组件校验失败。\((path as NSString).lastPathComponent)") }
         }
-        let watcher = target.appendingPathComponent("codex-sync-file-events")
-        guard fs.isExecutableFile(atPath: watcher.path) else { throw SyncError("找不到可运行的文件监听组件。") }
-        let hash = SHA256.hash(data: try Data(contentsOf: watcher)).map { String(format: "%02x", $0) }.joined()
-        guard hash == engine.watcherSHA256 else { throw SyncError("文件监听组件校验失败。") }
+        let helper = target.appendingPathComponent(engine.helperFilename)
+        guard let expected = engine.helperDigest, fs.isExecutableFile(atPath: helper.path),
+              controlsDigest(try Data(contentsOf: helper)) == expected else {
+            throw SyncError("同步组件校验失败。")
+        }
     }
 
     func restart() throws {
@@ -1105,9 +1100,6 @@ struct SyncService: Sendable {
                 value["providerInstanceId"] = priorActive?.providerInstanceId ?? "codex"
                 value["enabledAt"] = Date().timeIntervalSince1970 * 1000
                 value["profileId"] = LocalCodexDirectory.key(test.directory)
-                value["syncArchiveState"] = true
-                value["syncArchiveBackToCodex"] = true
-                value["syncDeleteBackToCodex"] = false
                 value["adoptExistingThreads"] = test.change == .first && test.detectedHome == test.directory
                 if let root = try priorActive.flatMap({ try readControls(configuration: $0).projectRoot }) {
                     value["t3NewProjectsRoot"] = root
@@ -1155,28 +1147,16 @@ struct SyncService: Sendable {
                 }
                 if isNewProfile, value["codexDesktopApplication"] != nil {
                     value["projectSyncFromSequence"] = sequence
-                    value["projectRemovalSyncFromSequence"] = sequence
                 }
                 let draftConfig = try JSONDecoder().decode(SyncConfiguration.self, from: json(value))
                 var controls = priorControl ?? SyncControls(configuration: draftConfig)
                 if test.change == .restore {
-                    value["reviewT3After"] = value["reviewT3After"] ?? controls.t3DeleteAfter
-                    value["reviewT3Through"] = sequence
-                    controls.t3DeleteAfter = sequence
                     controls.projectAddAfter = sequence
-                    controls.projectRemoveAfter = sequence
                     controls.retainedProjects = value.removeValue(forKey: "retainedProjectEvents") as? [Int]
-                    if controls.deleteToT3 || controls.deleteImportedSource == true {
-                        controls.codexDeleteAfter = try fileEventCheckpoint()
-                        controls.codexDeletionEpoch = UUID().uuidString
-                        if controls.deleteImportedSource == true { controls.deleteImportedAfter = controls.codexDeleteAfter }
-                    }
                 }
                 if isNewProfile && draftConfig.codexDesktopApplication == nil {
                     controls.projectAdd = true
-                    controls.projectRemove = true
                     controls.projectAddAfter = sequence
-                    controls.projectRemoveAfter = sequence
                 }
                 if let previous = priorActive, let data = plan.current, previous.codexHome != test.directory {
                     var old = try object(data)
@@ -1343,16 +1323,7 @@ struct SyncService: Sendable {
     }
 
     private func runtimeFiles(for engine: EngineManifest) -> [String] {
-        Self.runtimeFiles + (engine.supervisedSync == true ? ["codex-sync-offline.fragment"] : [])
-    }
-
-    private func fileEventCheckpoint() throws -> String {
-        let watcher = support.appendingPathComponent("codex-sync-file-events")
-        let result = try command(watcher.path, ["--checkpoint"])
-        guard result.status == 0, let checkpoint = UInt64(result.lastLine), checkpoint > 0 else {
-            throw SyncError("无法读取 Codex 文件事件检查点。")
-        }
-        return String(checkpoint)
+        Self.runtimeFiles + [engine.helperFilename] + (engine.supervisedSync == true ? ["codex-sync-offline.fragment"] : [])
     }
 
     private func waitForDirectoryVerification(configuration: SyncConfiguration) throws {

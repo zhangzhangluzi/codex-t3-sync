@@ -14,7 +14,7 @@ import tempfile
 
 root = Path(__file__).resolve().parent
 build = root / 'build'
-version = '1.7.13'
+version = '1.8.2'
 name = 'Codex T3 Sync'
 t3 = Path('/Applications/T3 Code (Beta).app/Contents')
 bundle_id = 'com.toptopi.codex-t3-sync.app'
@@ -57,11 +57,11 @@ with tempfile.TemporaryDirectory(prefix='assemble-', dir=build) as directory:
 
     run('/usr/bin/xcrun', 'swiftc', '-O', '-target', 'arm64-apple-macosx13.0', '-parse-as-library',
         '-lsqlite3', *sorted((root / 'Sources').glob('*.swift')), '-o', executable)
-    watcher = payload / 'codex-sync-file-events'
+    helper = payload / 'codex-sync-native'
     run('/usr/bin/xcrun', 'clang', '-O2', '-target', 'arm64-apple-macosx13.0',
-        '-framework', 'CoreServices', '-framework', 'ImageIO', '-framework', 'CoreGraphics',
-        payload / 'codex-sync-file-events.c', '-o', watcher)
-    sign(watcher)
+        '-framework', 'CoreFoundation', '-framework', 'ImageIO', '-framework', 'CoreGraphics',
+        payload / 'codex-sync-native.c', '-o', helper)
+    sign(helper)
     icon = staging / 'Sync.iconset'
     run('/usr/bin/xcrun', 'swift', root / 'Tools/DrawIcon.swift', icon)
     run('/usr/bin/iconutil', '-c', 'icns', icon, '-o', resources / 'Sync.icns')
@@ -83,11 +83,11 @@ with tempfile.TemporaryDirectory(prefix='assemble-', dir=build) as directory:
         'shareT3Client': True,
         'supervisedSync': True,
         'verifiedControls': True,
+        'nativeHelperSHA256': sha256(helper),
         'files': {
             filename: sha256(preview / filename)
             for filename in patch_sources
         } | {str(file.relative_to(preview)): sha256(file) for file in runtime_files},
-        'watcherSHA256': sha256(watcher),
     }
     for file in runtime_files:
         packaged = payload / 'Patches' / file.relative_to(preview)

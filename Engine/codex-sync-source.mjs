@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync, watch } from 'node:fs';
+import { constants, existsSync, lstatSync, readFileSync, realpathSync, statSync, watch } from 'node:fs';
 import { link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
@@ -189,7 +189,7 @@ async function validatedCodexImage(config, bytes, expectedDigest = null) {
   const digest = imageDigest(bytes);
   if (expectedDigest !== null && digest !== expectedDigest) return { reason: 'imageDifferentBytes' };
   return new Promise((resolve) => {
-    const child = spawn(config.fileEventsBinary, ['--decode-codex-image'], { stdio: ['pipe', 'ignore', 'ignore'] });
+    const child = spawn(config.nativeHelperBinary, ['--decode-codex-image'], { stdio: ['pipe', 'ignore', 'ignore'] });
     const timer = setTimeout(() => child.kill(), 10000);
     child.once('error', () => {
       clearTimeout(timer);
@@ -623,7 +623,7 @@ function legacyT3TranscriptSeed(records, messages, checkpoint) {
 }
 
 async function withTranscriptWriter(config, nativeId, callback) {
-  const child = spawn(config.fileEventsBinary, ['--hold-transcript-writer', config.codexHome, nativeId], {
+  const child = spawn(config.nativeHelperBinary, ['--hold-transcript-writer', config.codexHome, nativeId], {
     stdio: ['pipe', 'pipe', 'ignore'],
   });
   child.stdin.on('error', () => {});
@@ -653,7 +653,7 @@ function sameTranscriptFile(before, after) {
     before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
 }
 
-function transcriptPlan(records, messages) {
+function transcriptPlan(records, messages, after) {
   const checkpoint = records.find((record) => Array.isArray(record.t3_transcript_seed))?.t3_transcript_seed;
   const legacy = records[0].payload.t3_transcript_tracking === 1 ? undefined
     : legacyT3TranscriptSeed(records, messages, checkpoint);
@@ -669,6 +669,7 @@ function transcriptPlan(records, messages) {
   const repairs = [];
   let blocked = false;
   for (const message of messages) {
+    if (after !== null && Date.parse(message.timestamp) < after) continue;
     const index = positions.get(message.id);
     if (index === undefined) {
       pending.messages += 1;
@@ -793,7 +794,7 @@ async function appendT3TranscriptRollout(config, sourceThreadId, native, message
       header.payload.t3_transcript_source !== sourceThreadId) return { state: 'conflict' };
   if (header.payload.history_mode !== 'legacy' || records.some((record) => record.ordinal !== undefined)) return { state: 'format' };
 
-  const plan = transcriptPlan(records, rendered);
+  const plan = transcriptPlan(records, rendered, options.after ?? null);
   if (plan === null) return { state: 'conflict' };
   const { positions, pending, repairs, added, seed } = plan;
   if (options.inspectOnly || !canApply()) return { state: 'deferred', pending };
@@ -885,9 +886,7 @@ export function readCodexSyncConfig() {
     throw new Error('Invalid imported Codex conversation settings');
   }
   if ((config.profileId !== undefined && config.profileId !== createHash('sha256').update(config.codexHome).digest('hex')) ||
-      (config.directoryIdentity !== undefined && !/^\d+:\d+$/.test(config.directoryIdentity)) ||
-      (config.reviewT3Through !== undefined && (!Number.isSafeInteger(config.reviewT3Through) ||
-        !Number.isSafeInteger(config.reviewT3After) || config.reviewT3After < 0 || config.reviewT3Through < config.reviewT3After))) {
+      (config.directoryIdentity !== undefined && !/^\d+:\d+$/.test(config.directoryIdentity))) {
     throw new Error('Invalid Codex directory binding');
   }
   const state = config.profileId === undefined ? path : join(dirname(path), 'connections', config.profileId, 'state');
@@ -900,39 +899,20 @@ export function readCodexSyncConfig() {
   config.transcriptImportsPath = join(dirname(path), 'transcript-imports');
   config.inboundImagesPath = join(dirname(path), 'inbound-images');
   config.preferencesPath = join(dirname(path), 'application-preferences.json');
+  config.nativeHelperBinary = join(dirname(path), 'codex-sync-native');
   const support = dirname(path);
   if (basename(support) === 'Codex T3 Sync' && basename(dirname(support)) === 'Application Support' &&
       basename(join(support, '..', '..')) === 'Library') {
     config.orcaUserHome = join(support, '..', '..', '..');
-  }
-  config.fileEventsBinary = join(dirname(path), 'codex-sync-file-events');
-  config.deletionCursorPath = state + '.deletion-cursor';
-  config.deletionWindowPath = state + '.deletion-window';
-  config.unlinkEvidencePath = state + '.unlink-evidence';
-  config.archiveStatePath = state + '.archive-state';
-  if (config.deleteFromEventId !== undefined) {
-    if (typeof config.deleteFromEventId !== 'string' || !/^[1-9]\d{0,19}$/.test(config.deleteFromEventId)) {
-      throw new Error('Invalid Codex deletion sync checkpoint');
-    }
   }
   if (config.projectSyncFromSequence !== undefined &&
       (!Number.isSafeInteger(config.projectSyncFromSequence) || config.projectSyncFromSequence < 0 ||
        typeof config.codexDesktopApplication !== 'string' || !isAbsolute(config.codexDesktopApplication))) {
     throw new Error('Invalid Codex desktop project synchronization settings');
   }
-  if (config.projectRemovalSyncFromSequence !== undefined &&
-      (config.projectSyncFromSequence === undefined ||
-       !Number.isSafeInteger(config.projectRemovalSyncFromSequence) || config.projectRemovalSyncFromSequence < 0)) {
-    throw new Error('Invalid Codex desktop project removal checkpoint');
-  }
   if (config.t3NewProjectsRoot !== undefined &&
       (typeof config.t3NewProjectsRoot !== 'string' || !isAbsolute(config.t3NewProjectsRoot))) {
     throw new Error('Invalid T3 new project directory');
-  }
-  if (config.trustNewT3ProjectsRoot !== undefined &&
-      (config.projectSyncFromSequence === undefined || typeof config.trustNewT3ProjectsRoot !== 'string' ||
-       !isAbsolute(config.trustNewT3ProjectsRoot))) {
-    throw new Error('Invalid T3 project folder trust settings');
   }
   return config;
 }
@@ -953,96 +933,59 @@ export function codexDirectoryMatches(config) {
 }
 
 export function readCodexSyncControls(config) {
-  const defaults = {
-    version: 1,
-    paused: false,
-    archiveToT3: config.syncArchiveState === true,
-    archiveToCodex: config.syncArchiveState === true && config.syncArchiveBackToCodex === true,
-    deleteToT3: config.deleteFromEventId !== undefined,
-    deleteToCodex: config.syncDeleteBackToCodex === true,
-    deleteImportedSource: false,
-    projectAdd: config.projectSyncFromSequence !== undefined,
-    projectRemove: config.projectRemovalSyncFromSequence !== undefined,
-    autoTrust: config.trustNewT3ProjectsRoot !== undefined,
-    projectRoot: config.t3NewProjectsRoot ?? null,
-    trustRoot: config.trustNewT3ProjectsRoot ?? null,
-    codexDeleteAfter: config.deleteFromEventId ?? null,
-    codexDeletionEpoch: null,
-    t3DeleteAfter: 0,
-    projectAddAfter: config.projectSyncFromSequence ?? 0,
-    projectRemoveAfter: config.projectRemovalSyncFromSequence ?? 0,
-  };
   const authority = JSON.parse(readFileSync(config.controlsPath + '.verified', 'utf8'));
   const data = readFileSync(config.controlsPath);
   const scope = ['codexHome', 'providerInstanceId', 'configurationRevision', 'directoryIdentity'];
-  const validEventId = (id) => typeof id === 'string' && /^[1-9]\d{0,19}$/.test(id);
   if (authority?.version !== 1 || !Number.isSafeInteger(authority.revision) || authority.revision < 1 ||
       scope.some((key) => (authority[key] ?? null) !== (config[key] ?? null)) ||
       typeof authority.contents !== 'string' || !Buffer.from(authority.contents, 'base64').equals(data) ||
-      authority.digest !== createHash('sha256').update(data).digest('hex') || !validEventId(authority.copyObserveAfter)) {
+      authority.digest !== createHash('sha256').update(data).digest('hex')) {
     throw new Error('The saved synchronization policy could not be verified');
   }
-  const controls = JSON.parse(data.toString('utf8'));
-  if (controls !== null && typeof controls === 'object') {
-    controls.projectRoot ??= null;
-    controls.trustRoot ??= null;
-    controls.codexDeleteAfter ??= null;
-    controls.codexDeletionEpoch ??= null;
-    controls.deleteImportedSource ??= false;
-    controls.deleteImportedAfter ??= null;
-    if (controls.retainedProjects !== undefined &&
-        (!Array.isArray(controls.retainedProjects) ||
-         controls.retainedProjects.some((sequence) => !Number.isSafeInteger(sequence) || sequence <= 0))) {
-      throw new Error('Invalid retained project events');
-    }
-  }
-  if (controls?.version !== defaults.version ||
-      Object.keys(defaults).some((key) => typeof defaults[key] === 'boolean' && typeof controls[key] !== 'boolean') ||
-      [controls.projectRoot, controls.trustRoot].some((path) => path !== null && (typeof path !== 'string' || !isAbsolute(path))) ||
-      [controls.t3DeleteAfter, controls.projectAddAfter, controls.projectRemoveAfter].some((value) =>
-        !Number.isSafeInteger(value) || value < 0) ||
-      (controls.codexDeleteAfter !== null && (typeof controls.codexDeleteAfter !== 'string' ||
-        !/^[1-9]\d{0,19}$/.test(controls.codexDeleteAfter))) ||
-      (controls.deleteToT3 && controls.codexDeleteAfter === null) ||
-      (controls.deleteImportedSource && !validEventId(controls.deleteImportedAfter)) ||
-      (controls.codexDeletionEpoch !== null &&
-        (typeof controls.codexDeletionEpoch !== 'string' || !/^[0-9a-f-]{36}$/i.test(controls.codexDeletionEpoch))) ||
-      [controls.nativeProjectAdd, controls.nativeProjectRemove].some((value) => value !== undefined && typeof value !== 'boolean') ||
-      ((controls.projectAdd || controls.projectRemove) && config.codexDesktopApplication === undefined)) {
+  const saved = JSON.parse(data.toString('utf8'));
+  const projectAdd = config.codexDesktopApplication === undefined ? (saved?.nativeProjectAdd ?? saved?.projectAdd) : saved?.projectAdd;
+  const projectRoot = saved?.projectRoot ?? null;
+  const retainedProjects = saved?.retainedProjects ?? [];
+  const conversationSyncFrom = saved?.conversationSyncFrom ?? null;
+  const newProjectTrust = saved?.newProjectTrust ?? null;
+  if (saved?.version !== 1 || typeof saved.paused !== 'boolean' || typeof projectAdd !== 'boolean' ||
+      !Number.isSafeInteger(saved.projectAddAfter) || saved.projectAddAfter < 0 ||
+      (conversationSyncFrom !== null && (!Number.isSafeInteger(conversationSyncFrom) ||
+        conversationSyncFrom < 0 || conversationSyncFrom > 8640000000000000)) ||
+      (newProjectTrust !== null && (typeof newProjectTrust.root !== 'string' || !isAbsolute(newProjectTrust.root) ||
+        typeof newProjectTrust.rootIdentity !== 'string' || !/^\d+:\d+$/.test(newProjectTrust.rootIdentity) ||
+        !Number.isSafeInteger(newProjectTrust.afterSequence) || newProjectTrust.afterSequence < 0)) ||
+      (projectRoot !== null && (typeof projectRoot !== 'string' || !isAbsolute(projectRoot))) ||
+      !Array.isArray(retainedProjects) || retainedProjects.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
     throw new Error('Invalid Codex synchronization controls');
   }
-  if (config.codexDesktopApplication === undefined) {
-    controls.projectAdd = controls.nativeProjectAdd ?? false;
-    controls.projectRemove = controls.nativeProjectRemove ?? false;
-  }
-  const preferences = (() => {
-    try { return JSON.parse(readFileSync(config.preferencesPath, 'utf8')); }
-    catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      return {};
-    }
-  })();
-  controls.waitingLoginStart = preferences.syncAtLogin === false &&
+  let preferences = {};
+  try { preferences = JSON.parse(readFileSync(config.preferencesPath, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const waitingLoginStart = preferences.syncAtLogin === false &&
     (!process.env.CODEX_T3_SYNC_LOGIN_SESSION || preferences.startedSession !== process.env.CODEX_T3_SYNC_LOGIN_SESSION);
-  if (controls.waitingLoginStart) controls.paused = true;
-  controls.copyObserveAfter = authority.copyObserveAfter;
-  return controls;
+  return { paused: saved.paused || waitingLoginStart, waitingLoginStart, projectAdd, projectRoot,
+    projectAddAfter: saved.projectAddAfter, retainedProjects, conversationSyncFrom, newProjectTrust };
 }
 
-export function codexDeletionWatchScope(controls, copies) {
-  const nativeFloor = controls.deleteToT3 ? controls.codexDeleteAfter : null;
-  const copyFloor = copies ? controls.copyObserveAfter : null;
-  const floor = nativeFloor !== null && (copyFloor === null || BigInt(nativeFloor) <= BigInt(copyFloor))
-    ? nativeFloor : copyFloor;
-  return floor === null ? null : {
-    floor, nativeFloor, epoch: controls.deleteToT3 ? controls.codexDeletionEpoch : null, copies,
-  };
+export function newT3ProjectFolderIdentity(root, controls) {
+  try {
+    if (controls === undefined) {
+      const config = readCodexSyncConfig();
+      if (config === null) return null;
+      controls = readCodexSyncControls(config);
+    }
+    const scope = controls.newProjectTrust;
+    if (scope === null || controls.projectRoot !== scope.root || dirname(root) !== scope.root ||
+        realpathSync(root) !== root) return null;
+    const parent = lstatSync(scope.root, { bigint: true });
+    const folder = lstatSync(root, { bigint: true });
+    if (!parent.isDirectory() || scope.rootIdentity !== `${parent.dev}:${parent.ino}` || !folder.isDirectory()) return null;
+    return `${folder.dev}:${folder.ino}:${folder.birthtimeNs}`;
+  } catch {
+    return null;
+  }
 }
-
-const reviewRequestName = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/;
-const reviewActions = new Set(['recheck', 'keep', 'handled', 'delete', 'checkProject', 'repairProject', 'keepProject',
-  'retryTranscript', 'mergeTranscript', 'archivePreferT3', 'archivePreferCodex',
-  'recheckInboundImage', 'repairInboundImage']);
 
 export async function readCodexReviewRequests(config) {
   const folder = config.reviewRequestsPath;
@@ -1504,31 +1447,6 @@ export class CodexChangeMonitor {
   }
 }
 
-export async function codexDeletionWindow(config, controls, pairs, archiveStates, previous) {
-  const { codexDeleteAfter: floor, codexDeletionEpoch: epoch } = controls;
-  if (epoch === null && floor === config.deleteFromEventId) return new Set();
-  const identity = { floor, epoch, codexHome: config.codexHome };
-  let saved;
-  if (previous === null) {
-    try {
-      saved = JSON.parse(await readFile(config.deletionWindowPath, 'utf8'));
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-  }
-  const matches = saved?.codexHome === identity.codexHome && saved.epoch === epoch && saved.floor === floor;
-  if (matches && (!Array.isArray(saved.excluded) || saved.excluded.some((id) => typeof id !== 'string'))) {
-    throw new Error('Invalid Codex deletion activation window');
-  }
-  const old = previous ?? (matches ? new Set(saved.excluded) : null);
-  const candidates = old ?? new Set(pairs.map((pair) => pair.native_id));
-  const absent = new Set([...candidates].filter((id) => typeof archiveStates.get(id) !== 'boolean'));
-  if (old === null || old.size !== absent.size) {
-    await writeCodexSyncState(config.deletionWindowPath, JSON.stringify({ ...identity, excluded: [...absent] }) + '\n');
-  }
-  return absent;
-}
-
 export function codexSyncNamedProjectRoot(fallback) {
   try {
     const config = readCodexSyncConfig();
@@ -1611,6 +1529,20 @@ export async function codexDesktopWorkspaceRoot(path) {
   return canonical;
 }
 
+export async function openNewCodexDesktopProject(config, root) {
+  const desktopHome = await realpath(join(userInfo().homedir, '.codex')).catch(() => null);
+  if (desktopHome !== config.codexHome || await codexDesktopWorkspaceRoot(root) !== root) {
+    throw new Error('The project is outside the verified Codex desktop connection');
+  }
+  // The desktop's own folder event registers both its sidebar entry and the native project.
+  return new Promise((resolve, reject) => {
+    execFile('/usr/bin/open', ['-g', '-a', config.codexDesktopApplication, root], { timeout: 10000 }, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+}
+
 function readDesktopSetting(database, key, fallback) {
   const entry = database.prepare("SELECT value FROM settings WHERE scope = 'global' AND key = ?").get(key);
   return entry === undefined ? fallback : JSON.parse(entry.value);
@@ -1656,116 +1588,6 @@ export async function resolveProjectAssignmentTarget(target, catalog) {
   }
   if (catalog.nativeRoots.get(nativeId) !== root) return { reason: 'projectRegistrationChanged', root, legacyId };
   return { nativeId, legacyId, root };
-}
-
-export async function removeCodexDesktopFolderProject(config, binding, reader) {
-  const { root, legacyId, requestedAt } = binding;
-  const { projects, nativeIds } = await readCodexDesktopProjects(config.codexHome);
-  let id = legacyId;
-  if (id === null) {
-    const candidates = [];
-    for (const project of Object.values(projects)) {
-      if (!isLocalFolderProject(project) || !(project.createdAt >= requestedAt)) continue;
-      const path = project.rootPaths[0];
-      if (await realpath(path).catch(() => path) === root) candidates.push(project.id);
-    }
-    if (candidates.length > 1) return 'projectFolderConflict';
-    if (candidates.length === 0) return null;
-    id = candidates[0];
-  }
-  const legacy = projects[id];
-  if (legacy !== undefined) {
-    if (!isLocalFolderProject(legacy)) return 'projectRegistrationChanged';
-    const path = legacy.rootPaths[0];
-    if (await realpath(path).catch(() => path) !== root) return 'projectRegistrationChanged';
-  }
-
-  // The desktop registry supplies identity. Codex owns the deletion and its tombstone.
-  const projectId = nativeIds[id];
-  if (typeof projectId !== 'string') return legacy === undefined ? null : 'waitingProjectRegistration';
-  return await reader.removeFolderProject(projectId, root) ? null : 'projectRegistrationChanged';
-}
-
-export async function codexFolderProjectRemovalConfirmed(config, binding, reader) {
-  const { codex_project_id: id, bound_root: root, native_project_key: registrationKey } = binding;
-  if (registrationKey !== null) {
-    if (id !== null && await reader.readProject(id) !== null) return false;
-    const native = await reader.listFolderProjects();
-    return ![...native.values()].some((projects) => projects.some((project) => project.registrationKey === registrationKey));
-  }
-  if (id === null) return false;
-  const { projects, nativeIds, registryAvailable } = await readCodexDesktopProjects(config.codexHome);
-  if (!registryAvailable || Object.hasOwn(projects, id)) return false;
-  const nativeId = nativeIds[id];
-  if (typeof nativeId === 'string') return await reader.readProject(nativeId) === null;
-
-  // Some desktop versions clear the mapping together with the removal. If another
-  // entry still points at the old folder, the missing ID alone cannot prove removal.
-  const boundRoot = await realpath(root).catch(() => root);
-  for (const project of Object.values(projects)) {
-    for (const path of Array.isArray(project?.rootPaths) ? project.rootPaths : []) {
-      if (typeof path === 'string' && await realpath(path).catch(() => path) === boundRoot) return false;
-    }
-  }
-  return !(await reader.listFolderProjects()).has(boundRoot);
-}
-
-export async function codexDesktopHomeMatches(config) {
-  if (config.codexDesktopApplication === undefined) return false;
-  const desktopHome = await realpath(join(userInfo().homedir, '.codex')).catch(() => null);
-  return desktopHome !== null && desktopHome === config.codexHome;
-}
-
-export async function openCodexDesktopFolders(config, roots) {
-  if (!await codexDesktopHomeMatches(config)) {
-    throw new Error('This Codex directory is separate from the running desktop');
-  }
-  return new Promise((resolve, reject) => {
-    // Use the desktop's normal Open Folder event so its sidebar is updated with the native project.
-    execFile('/usr/bin/open', ['-g', '-a', config.codexDesktopApplication, ...roots], { timeout: 10000 }, (error) => {
-      if (error) reject(error);
-      else resolve();
-    });
-  });
-}
-
-export async function requestTrustedCodexDesktopFolder(config, reader, root) {
-  if (!await reader.hasTrustedProject(root)) return false;
-  const running = await new Promise((resolve) => {
-    execFile('/usr/bin/lsappinfo', ['find', 'bundleID=com.openai.codex'], { timeout: 3000 }, (error, output) => {
-      resolve(!error && output.trim().startsWith('ASN:'));
-    });
-  });
-  if (!running) return false;
-  await openCodexDesktopFolders(config, [root]);
-  return true;
-}
-
-export async function trustNewT3ProjectFolders(config, roots) {
-  const managedRoot = await codexDesktopWorkspaceRoot(config.trustNewT3ProjectsRoot);
-  const candidates = [...new Set(roots)].filter((root) => dirname(root) === managedRoot);
-  if (candidates.length === 0) return;
-
-  const reader = new CodexHistoryReader(config);
-  try {
-    await reader.setProjectTrust(candidates);
-  } finally {
-    reader.close();
-  }
-}
-
-export function readCodexArchiveState(path) {
-  try {
-    const state = JSON.parse(readFileSync(path, 'utf8'));
-    if (state === null || typeof state !== 'object' || Array.isArray(state) ||
-        Object.values(state).some((value) => typeof value !== 'boolean')) {
-      throw new Error('Invalid saved Codex archive state');
-    }
-    return new Map(Object.entries(state));
-  } catch (error) {
-    if (error.code === 'ENOENT') return new Map();
-    throw error;
-  }
 }
 
 export async function writeCodexSyncState(path, text) {
@@ -1904,259 +1726,6 @@ export function hideMirroredDisplayMarkers(projection) {
   };
 }
 
-// Keep the source deletion evidence until T3 commits the corresponding delete.
-const removedRollout = /^rollout-(\d{4})-(\d{2})-(\d{2})T[0-9.:+-]+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/;
-
-function rolloutRemoval(filename, id) {
-  const match = removedRollout.exec(filename);
-  if (match === null) return null;
-  const [, year, month, day, nativeId] = match;
-  return { id, filename, year, month, day, nativeId };
-}
-
-export class CodexDeletionEvents {
-  #child;
-  #pending = new Map();
-  #tracked = new Map();
-  #pendingUnlinks = new Map();
-  #unlinksDirty = false;
-  #cursor;
-  #latest;
-  #failure = false;
-  #gap = null;
-  #ready = false;
-  #generation = 0;
-
-  constructor(config) {
-    this.config = config;
-    this.#cursor = BigInt(config.deleteFromEventId);
-    try {
-      const saved = readFileSync(config.deletionCursorPath, 'utf8').trim();
-      if (!/^[1-9]\d{0,19}$/.test(saved)) throw new Error('Invalid saved deletion cursor');
-      const id = BigInt(saved);
-      if (id > this.#cursor) this.#cursor = id;
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-    this.#latest = this.#cursor;
-    try {
-      const saved = JSON.parse(readFileSync(config.unlinkEvidencePath, 'utf8'));
-      if (saved.version !== 1 || saved.codexHome !== config.codexHome ||
-          saved.floor !== config.deleteFromEventId || saved.epoch !== config.deletionEpoch) return;
-      if (!Array.isArray(saved.files)) throw new Error('Invalid saved Codex unlink evidence');
-      for (const record of saved.files) {
-        const filename = typeof record === 'string' ? record : record?.filename;
-        const event = rolloutRemoval(filename, null);
-        if (event === null) throw new Error('Invalid saved Codex unlink evidence');
-        if (typeof record?.copyFloor === 'string' && /^[1-9]\d{0,19}$/.test(record.copyFloor)) {
-          event.copyFloor = record.copyFloor;
-        }
-        this.#pendingUnlinks.set(event.nativeId, event);
-      }
-      if (this.#pendingUnlinks.size > 0) this.#generation += 1;
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-  }
-
-  #releaseTracked(nativeId) {
-    const file = this.#tracked.get(nativeId);
-    if (!file) return;
-    this.#tracked.delete(nativeId);
-    closeSync(file.fd);
-  }
-
-  #observeUnlinks(copyFloor = undefined) {
-    for (const [nativeId, file] of this.#tracked) {
-      let metadata;
-      try { metadata = fstatSync(file.fd); }
-      catch {
-        this.#releaseTracked(nativeId);
-        continue;
-      }
-      // A rename (including archive and restore) keeps the links to the inode.
-      if (metadata.nlink !== 0) {
-        if (copyFloor !== undefined) file.event.copyFloor = copyFloor;
-        continue;
-      }
-      this.#pendingUnlinks.set(nativeId, file.event);
-      this.#unlinksDirty = true;
-      this.#generation += 1;
-      this.#releaseTracked(nativeId);
-    }
-  }
-
-  #trackRollouts(pairs, records, copyFloor) {
-    const origins = new Map();
-    for (const { native_id: nativeId } of pairs) {
-      const source = records.get(nativeId);
-      if (source?.originator === 'T3 Code') origins.set(nativeId, source);
-    }
-    for (const [nativeId, file] of this.#tracked) {
-      if (origins.get(nativeId)?.inode !== file.inode) this.#releaseTracked(nativeId);
-    }
-    // APFS can omit file events on the last unlink of a formerly hard-linked
-    // T3 rollout. Retain a bounded number of verified file handles to observe it.
-    for (const [nativeId, source] of origins) {
-      if (this.#tracked.size >= 128 || this.#tracked.has(nativeId)) continue;
-      const event = rolloutRemoval(basename(source.rollout), null);
-      if (event?.nativeId !== nativeId) continue;
-      let fd;
-      try {
-        fd = openSync(source.rollout, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-        const metadata = fstatSync(fd);
-        if (metadata.isFile() && metadata.ino === source.inode && metadata.nlink > 0) {
-          this.#tracked.set(nativeId, { fd, inode: source.inode, event: { ...event, copyFloor } });
-          fd = undefined;
-        }
-      } catch {
-        // The regular file journal still handles files unavailable to this check.
-      } finally {
-        if (fd !== undefined) closeSync(fd);
-      }
-    }
-  }
-
-  async #saveUnlinks() {
-    if (!this.#unlinksDirty) return;
-    const { codexHome, deleteFromEventId: floor, deletionEpoch: epoch } = this.config;
-    const files = [...this.#pendingUnlinks.values()].map(({ filename, copyFloor }) => ({ filename, copyFloor }));
-    await writeCodexSyncState(this.config.unlinkEvidencePath, JSON.stringify({ version: 1, codexHome, floor, epoch, files }) + '\n');
-    this.#unlinksDirty = false;
-  }
-
-  async close() {
-    const child = this.#child;
-    this.#child = undefined;
-    child?.kill();
-    try {
-      this.#observeUnlinks();
-      await this.#saveUnlinks();
-    } finally {
-      for (const nativeId of this.#tracked.keys()) this.#releaseTracked(nativeId);
-    }
-  }
-
-  async observe(copyFloor = undefined) {
-    this.#observeUnlinks(copyFloor);
-    await this.#saveUnlinks();
-    if (this.#failure) {
-      this.#failure = false;
-      throw new Error('Codex file event stream stopped');
-    }
-    if (!this.#child) this.#start();
-    return { generation: this.#generation, idle: this.idle, ready: this.ready, gap: this.gap };
-  }
-
-  async poll(pairs, records, copyFloor = null) {
-    await this.observe(copyFloor);
-    this.#trackRollouts(pairs, records, copyFloor);
-    return [...this.#pending.values(), ...this.#pendingUnlinks.values()];
-  }
-
-  get gap() {
-    return this.#gap;
-  }
-
-  acknowledgeGap(evidence) {
-    if (this.#gap === evidence) this.#gap = null;
-  }
-
-  get ready() {
-    return this.#ready;
-  }
-
-  get idle() {
-    return this.#child !== undefined && this.#ready && !this.#failure &&
-      this.#gap === null && this.#pending.size === 0 && this.#pendingUnlinks.size === 0 && this.#latest === this.#cursor;
-  }
-
-  #start() {
-    this.#ready = false;
-    const child = spawn(this.config.fileEventsBinary, [this.config.codexHome, String(this.#cursor)], {
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
-    this.#child = child;
-    const stopped = () => {
-      if (this.#child !== child) return;
-      this.#child = undefined;
-      this.#failure = true;
-      this.#ready = false;
-      this.#generation += 1;
-    };
-    child.once('error', stopped);
-    child.once('exit', stopped);
-    child.stdin.on('error', stopped);
-    const lines = createInterface({ input: child.stdout });
-    lines.on('line', (line) => {
-      if (this.#child !== child) return;
-      if (line === 'ready') {
-        this.#ready = true;
-        return;
-      }
-      if (line.startsWith('gap\t')) {
-        const id = line.slice(4);
-        if (/^\d{1,20}$/.test(id) && id !== this.#gap) {
-          this.#gap = id;
-          this.#generation += 1;
-        }
-        return;
-      }
-      const [rawId, filename] = line.split('\t');
-      if (!/^\d{1,20}$/.test(rawId) || filename === undefined) return;
-      const id = BigInt(rawId);
-      if (id <= this.#cursor || this.#pending.has(id)) return;
-      const event = rolloutRemoval(filename, id);
-      if (event === null) return;
-      this.#pending.set(id, event);
-      this.#generation += 1;
-      if (id > this.#latest) this.#latest = id;
-    });
-  }
-
-  check(event, present) { return checkCodexDeletion(this.config.codexHome, event, present); }
-
-  isIdle() {
-    this.#observeUnlinks();
-    return this.idle;
-  }
-
-  acknowledge(event) {
-    if (event.id !== null) this.#pending.delete(event.id);
-    else if (this.#pendingUnlinks.delete(event.nativeId)) this.#unlinksDirty = true;
-  }
-
-  async checkpoint() {
-    await this.#saveUnlinks();
-    let through = this.#latest;
-    // Retain any earlier, unresolved event in the OS journal for replay.
-    for (const id of this.#pending.keys()) {
-      if (id <= through) through = id - 1n;
-    }
-    if (through <= this.#cursor) return;
-    await writeCodexSyncState(this.config.deletionCursorPath, String(through) + '\n');
-    this.#cursor = through;
-  }
-}
-
-async function checkCodexDeletion(codexHome, event, present) {
-  const { filename, year, month, day, nativeId } = event;
-  // Archive and restore keep the original filename.
-  for (const path of [
-    join(codexHome, 'sessions', year, month, day, filename),
-    join(codexHome, 'archived_sessions', filename),
-  ]) {
-    try {
-      await stat(path);
-      return 'still-on-disk';
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-  }
-  return present.has(nativeId) ? 'pending' : 'deleted';
-}
-
-// The supervisor owns the deletion journal and file leases across worker handoffs.
 export function createCodexStandbyBridge() {
   if (process.env.CODEX_T3_SYNC_STANDBY !== '1' || !process.connected) return null;
   let sequence = 0;
@@ -2191,36 +1760,6 @@ export function createCodexStandbyBridge() {
     close: () => {
       process.off('message', receive);
       for (const finish of requests.values()) finish({ ok: false });
-    },
-    deletionEvents(config, observation) {
-      const scope = { home: config.codexHome, ...observation };
-      let acknowledged = [];
-      let gapAcknowledgement = null;
-      return {
-        gap: null,
-        ready: false,
-        copyAuthorization(value) { scope.copyFloor = value; },
-        check: (event, present) => checkCodexDeletion(config.codexHome, event, present),
-        isIdle: () => request('deletionIdle', { scope }),
-        async poll(pairs, records) {
-          const origins = pairs.flatMap(({ native_id }) => {
-            const source = records.get(native_id);
-            return source?.originator !== 'T3 Code' ? [] : [{ native_id, rollout: source.rollout, inode: source.inode }];
-          });
-          const result = await request('deletionPoll', { scope, origins });
-          this.ready = result.ready;
-          this.gap = result.gap;
-          return result.events.map((event) => ({ ...event, id: event.id === null ? null : BigInt(event.id) }));
-        },
-        acknowledge: (event) => { acknowledged.push({ id: event.id?.toString() ?? null, nativeId: event.nativeId }); },
-        acknowledgeGap: (gap) => { gapAcknowledgement = gap; },
-        async checkpoint() {
-          await request('deletionCheckpoint', { scope, acknowledged, gap: gapAcknowledgement });
-          acknowledged = [];
-          gapAcknowledgement = null;
-        },
-        async close() {},
-      };
     },
   };
 }
@@ -2348,37 +1887,6 @@ export class CodexHistoryReader {
     return data;
   }
 
-  async hasTrustedProject(root) {
-    await this.#connect();
-    const snapshot = await this.#send('config/read', { includeLayers: false, cwd: null });
-    return snapshot.config?.projects?.[root]?.trust_level === 'trusted';
-  }
-
-  async setProjectTrust(roots) {
-    await this.#connect();
-    const snapshot = await this.#send('config/read', { includeLayers: true, cwd: null });
-    const projects = snapshot.config?.projects ?? {};
-    const untrustedRoots = await Promise.all(Object.entries(projects)
-      .filter(([path, project]) => isAbsolute(path) && project?.trust_level === 'untrusted')
-      .map(([path]) => realpath(path).catch(() => path)));
-    const edits = roots.filter((root) => projects[root]?.trust_level == null && !untrustedRoots.some((parent) => {
-      const descendant = relative(parent, root);
-      return !isAbsolute(descendant) && descendant !== '..' && !descendant.startsWith('..' + sep);
-    })).map((root) => ({
-      keyPath: `projects.${JSON.stringify(root)}.trust_level`,
-      mergeStrategy: 'replace',
-      value: 'trusted',
-    }));
-    if (edits.length === 0) return;
-    const userLayer = snapshot.layers?.find((layer) => layer.name?.type === 'user');
-    const result = await this.#send('config/batchWrite', {
-      edits,
-      expectedVersion: userLayer?.version ?? null,
-      filePath: null,
-    });
-    if (result.status !== 'ok') throw new Error('Codex kept the existing folder trust policy');
-  }
-
   async listFolderProjects() {
     const projects = await this.#paged('project/list', { limit: 100 });
     const roots = new Map();
@@ -2386,10 +1894,34 @@ export class CodexHistoryReader {
       const root = await nativeFolderProjectRoot(project);
       if (root === null) continue;
       const matches = roots.get(root) ?? [];
-      matches.push({ id: project.id, registrationKey: project.metadata?.[nativeProjectRegistrationKey] });
+      matches.push({ id: project.id, name: project.name, registrationKey: project.metadata?.[nativeProjectRegistrationKey] });
       roots.set(root, matches);
     }
     return roots;
+  }
+
+  async trustNewT3ProjectFolder(root, canTrust) {
+    await this.#connect();
+    const snapshot = await this.#send('config/read', { includeLayers: true, cwd: null });
+    const projects = snapshot.config?.projects ?? {};
+    if (projects[root]?.trust_level != null) return true;
+    const untrustedRoots = await Promise.all(Object.entries(projects)
+      .filter(([path, project]) => isAbsolute(path) && project?.trust_level === 'untrusted')
+      .map(([path]) => realpath(path).catch(() => path)));
+    if (untrustedRoots.some((parent) => {
+      const child = relative(parent, root);
+      return !isAbsolute(child) && child !== '..' && !child.startsWith('..' + sep);
+    })) return true;
+    if (!canTrust()) return false;
+    const userLayer = snapshot.layers?.find((layer) => layer.name?.type === 'user');
+    const result = await this.#send('config/batchWrite', {
+      edits: [{ keyPath: `projects.${JSON.stringify(root)}.trust_level`, mergeStrategy: 'replace', value: 'trusted' }],
+      expectedVersion: userLayer?.version ?? null,
+      filePath: null,
+    });
+    if (result.status !== 'ok') throw new Error('Codex kept the existing folder trust policy');
+    const verified = await this.#send('config/read', { includeLayers: false, cwd: null });
+    return verified.config?.projects?.[root]?.trust_level === 'trusted';
   }
 
   async projectAssignmentCatalog(includeDesktop) {
@@ -2511,11 +2043,7 @@ export class CodexHistoryReader {
       }
       await this.#send('thread/metadata/update', { threadId: id, projectId: destination.nativeId });
     }
-    let archived = relative(this.config.codexHome, thread.path).startsWith('archived_sessions' + sep);
-    if (!archived && source.archived_at !== null) {
-      await this.#send('thread/archive', { threadId: id });
-      archived = true;
-    }
+    const archived = relative(this.config.codexHome, thread.path).startsWith('archived_sessions' + sep);
     const expectedProject = thread.projectId ?? destination?.nativeId;
     // The desktop uses indexed history. Seeing the rollout on disk alone is not enough.
     const { data } = await this.#send('thread/list', {
@@ -2523,7 +2051,8 @@ export class CodexHistoryReader {
       currentAccountOnly: true, modelProviders: [], sourceKinds: ['vscode'], limit: 2,
       ...(expectedProject === undefined ? {} : { projectId: expectedProject }),
     });
-    if (data.length !== 1 || data[0].id !== id || data[0].name !== source.title) {
+    const indexedTitle = data[0]?.name ?? data[0]?.preview;
+    if (data.length !== 1 || data[0].id !== id || indexedTitle !== source.title) {
       return { reason: 'transcriptWaitingForCodexList' };
     }
     if (proof !== undefined && !await this.verifyT3TranscriptVisibility(id, proof)) return { reason: 'transcriptReadback' };
@@ -2560,129 +2089,6 @@ export class CodexHistoryReader {
     return expected.size === 0;
   }
 
-  async mergeT3CodexTranscript(sourceThreadId, originalId, duplicateId, cwd, canApply, { retire = false } = {}) {
-    if (originalId === duplicateId) return { state: 'conflict' };
-    const original = await this.requireT3Transcript(originalId, sourceThreadId, cwd);
-    const duplicate = await this.requireLocalThread(duplicateId);
-    if (original.historyMode !== 'legacy' || duplicate.historyMode !== 'paginated' ||
-        original.originator !== 'T3 Code' || duplicate.originator !== 'T3 Code' ||
-        original.attachedToThreadId != null || original.parentThreadId != null ||
-        duplicate.attachedToThreadId != null || duplicate.parentThreadId != null ||
-        await realpath(duplicate.cwd).catch(() => null) !== await realpath(original.cwd)) return { state: 'conflict' };
-    const alreadyArchived = relative(this.config.codexHome, duplicate.path).startsWith('archived_sessions' + sep);
-    const originalArchived = relative(this.config.codexHome, original.path).startsWith('archived_sessions' + sep);
-    if (originalArchived || (!retire && alreadyArchived)) return { state: 'conflict' };
-    if (!await (this.#transcriptWriterCompatibility ??= this.#probeTranscriptWriter())) return { state: 'format' };
-
-    const result = await withTranscriptWriter(this.config, originalId, (ownsOriginal) =>
-      withTranscriptWriter(this.config, duplicateId, async (ownsDuplicate) => {
-        if (!canApply()) return { state: 'deferred' };
-        const files = [];
-        for (const thread of [original, duplicate]) {
-          const path = await this.localRollout(thread.path);
-          if (!path || !basename(path).endsWith('-' + thread.id + '.jsonl')) return { state: 'conflict' };
-          const stamp = await lstat(path, { bigint: true });
-          if (!stamp.isFile() || stamp.uid !== BigInt(process.getuid())) return { state: 'conflict' };
-          const data = await readFile(path);
-          if (data.at(-1) !== 10 || !sameTranscriptFile(stamp, await lstat(path, { bigint: true }))) {
-            return { state: 'deferred' };
-          }
-          files.push({ path, stamp, data, records: data.toString('utf8').trimEnd().split('\n').map(JSON.parse) });
-        }
-        const [target, source] = files;
-        if (target.records[0]?.payload?.t3_transcript_source !== sourceThreadId ||
-            target.records[0]?.payload?.id !== originalId || source.records[0]?.payload?.id !== duplicateId ||
-            source.records[0]?.payload?.t3_transcript_source !== undefined) return { state: 'conflict' };
-        const digest = createHash('sha256').update(source.data).digest('hex');
-        const receipt = target.records.find((record) => record.t3_transcript_merge?.duplicateId === duplicateId);
-        if (receipt) {
-          if (receipt.t3_transcript_merge.digest !== digest) return { state: 'conflict' };
-        } else if (retire) {
-          return { state: 'conflict' };
-        }
-        const turns = await this.#paged('thread/turns/list', { threadId: duplicateId, itemsView: 'full', limit: 20 });
-        if (!turns.length || turns.some((turn) => turn.status !== 'completed')) return { state: 'conflict' };
-        const expected = new Map(turns.map((turn) => [turn.id, transcriptVisibleItems(turn)]));
-        if (receipt) {
-          return { state: await this.verifyT3TranscriptVisibility(originalId, expected) ? 'merged' : 'readback',
-            turns: expected.size, stamp: source.stamp, path: source.path };
-        }
-        const existing = new Set(target.records.filter((r) => r.payload?.type === 'task_started').map((r) => r.payload.turn_id));
-        if ([...expected.keys()].some((id) => existing.has(id))) return { state: 'conflict' };
-        const appended = [];
-        const indices = new Set();
-        let turn;
-        const completed = new Set();
-        for (const { ordinal, ...record } of source.records) {
-          if (record.type === 'event_msg' && record.payload.type === 'task_started') {
-            turn = record.payload.turn_id;
-            if (!expected.has(turn) || completed.has(turn)) return { state: 'conflict' };
-          }
-          if (!turn) continue;
-          if (record.type === 'event_msg' && record.payload.thread_id === duplicateId) record.payload.thread_id = originalId;
-          if (appended.length === 0) record.t3_transcript_merge = { duplicateId, digest };
-          const { type, item } = record.type === 'event_msg' ? record.payload : {};
-          if (type === 'item_completed' && (item?.type === 'UserMessage' || item?.type === 'AgentMessage')) {
-            // Store a single legacy display event. Codex turns it into item_completed
-            // when it migrates the conversation to paginated history.
-            const user = item.type === 'UserMessage';
-            const content = item.content ?? [];
-            if (user && content.some((part) => part.type !== 'text' && part.type !== 'image')) return { state: 'format' };
-            const message = content.filter((part) => part.type === (user ? 'text' : 'Text')).map((part) => part.text).join('');
-            const payload = user ? {
-              type: 'user_message', message, images: content.filter((part) => part.type === 'image').map((part) => part.url),
-              local_images: [], text_elements: [],
-            } : { type: 'agent_message', message, phase: item.phase };
-            indices.add(appended.length);
-            appended.push({ timestamp: record.timestamp, type: 'event_msg', payload });
-          } else {
-            appended.push(record);
-          }
-          if (type === 'task_complete') {
-            if (record.payload.turn_id !== turn) return { state: 'conflict' };
-            completed.add(turn);
-            turn = undefined;
-          }
-        }
-        const proof = transcriptTurnProof(appended, indices);
-        if (turn || completed.size !== expected.size || !proof || proof.size !== expected.size ||
-            [...proof].some(([id, items]) => JSON.stringify(items) !== JSON.stringify(expected.get(id)))) {
-          return { state: 'conflict' };
-        }
-        const bytes = Buffer.concat([target.data, Buffer.from(appended.map((record) => JSON.stringify(record)).join('\n') + '\n')]);
-        const temporary = join(dirname(target.path), '.t3-transcript-merge-' + randomUUID());
-        try {
-          const file = await open(temporary, 'wx', Number(target.stamp.mode & 0o777n));
-          try {
-            await file.writeFile(bytes);
-            await file.sync();
-          } finally {
-            await file.close();
-          }
-          if (!ownsOriginal() || !ownsDuplicate() || !canApply() ||
-              !sameTranscriptFile(target.stamp, await lstat(target.path, { bigint: true })) ||
-              !sameTranscriptFile(source.stamp, await lstat(source.path, { bigint: true }))) return { state: 'deferred' };
-          await rename(temporary, target.path);
-          if (!(await readFile(target.path)).equals(bytes) ||
-              !await this.verifyT3TranscriptVisibility(originalId, expected)) return { state: 'readback' };
-          return { state: 'merged', turns: expected.size };
-        } finally {
-          await unlink(temporary).catch((error) => { if (error.code !== 'ENOENT') throw error; });
-        }
-      }));
-    if (!retire || result.state !== 'merged' || alreadyArchived) return result;
-    if (!canApply() || !sameTranscriptFile(result.stamp, await lstat(result.path, { bigint: true }))) {
-      return { state: 'deferred' };
-    }
-    try {
-      await this.setArchived(duplicateId, true);
-    } catch (error) {
-      if (error.rpcMessage === 'thread ' + duplicateId + ' already has an active writer') return { state: 'busy' };
-      throw error;
-    }
-    return { state: 'retired', turns: result.turns };
-  }
-
   async syncT3TranscriptFollowup(sourceThreadId, nativeId, messages, attachmentsDir, canApply, options = {}) {
     if (t3TranscriptNativeId(this.config.codexHome, sourceThreadId) !== nativeId) return { state: 'conflict' };
     if (!await this.hasNativeThread(nativeId)) return { state: 'missing' };
@@ -2708,15 +2114,12 @@ export class CodexHistoryReader {
         home, 'openai', this.cliVersion ?? '0.171.0', t3TranscriptNativeId(home, 'writer-test'));
       await isolated.#connect();
       const guard = await withTranscriptWriter(config, copy.id, async () => {
-        for (const method of ['thread/resume', 'thread/archive', 'thread/delete']) {
-          try {
-            await isolated.#send(method, { threadId: copy.id, ...method === 'thread/resume' ? { excludeTurns: true } : {} });
-            return { state: 'unsupported' };
-          } catch (error) {
-            if (error.rpcMessage !== 'thread ' + copy.id + ' already has an active writer') return { state: 'unsupported' };
-          }
+        try {
+          await isolated.#send('thread/resume', { threadId: copy.id, excludeTurns: true });
+          return { state: 'unsupported' };
+        } catch (error) {
+          return { state: error.rpcMessage === 'thread ' + copy.id + ' already has an active writer' ? 'verified' : 'unsupported' };
         }
-        return { state: 'verified' };
       });
       return guard.state === 'verified';
     } catch {
@@ -2725,19 +2128,6 @@ export class CodexHistoryReader {
       isolated.close();
       await rm(home, { recursive: true, force: true });
     }
-  }
-
-  async removeFolderProject(projectId, root) {
-    const project = await this.readProject(projectId);
-    if (project === null) return true;
-    if (project?.id !== projectId || await nativeFolderProjectRoot(project) !== root) return false;
-    try {
-      // The native project API detaches member conversations and leaves their records intact.
-      await this.#send('project/delete', { projectId });
-    } catch (error) {
-      if (error.rpcMessage !== 'project not found: ' + projectId) throw error;
-    }
-    return true;
   }
 
   async assignThreadToFolderProject(nativeId, { nativeId: projectId, legacyId, root }, canApply, orcaBot = null) {
@@ -2832,7 +2222,7 @@ export class CodexHistoryReader {
     const previous = this.#inventory?.records.get(entry.id);
     const workspaceRoot = previous?.entry.cwd === entry.cwd && previous.workspaceRoot
       ? previous.workspaceRoot : await realpath(entry.cwd).catch(() => null);
-    return { ...entry, entry, archived, version, workspaceRoot, rollout, inode: meta.ino, size: meta.size };
+    return { ...entry, entry, archived, version, workspaceRoot, rollout, inode: meta.ino, size: meta.size, modifiedAt: meta.mtimeMs };
   }
 
   async #refreshInventory(discoverIds = []) {
@@ -2848,7 +2238,7 @@ export class CodexHistoryReader {
         sortDirection: 'desc',
         // Omission restricts Codex to the current model provider, even inside this same home.
         modelProviders: [],
-        sourceKinds: ['cli', 'vscode', 'appServer'],
+        sourceKinds: ['cli', 'vscode', 'appServer', 'exec'],
         limit: 100,
       };
       const entries = await this.#paged('thread/list', query);
@@ -2920,51 +2310,6 @@ export class CodexHistoryReader {
     return thread;
   }
 
-  async setArchived(nativeId, archived) {
-    await this.requireLocalThread(nativeId);
-    const method = archived ? 'thread/archive' : 'thread/unarchive';
-    await this.#send(method, { threadId: nativeId });
-  }
-
-  async #deletionTargetAbsent(nativeId) {
-    for (const archived of [false, true]) {
-      const rows = await this.#paged('thread/list', {
-        archived, includedThreadIds: [nativeId], useStateDbOnly: true, modelProviders: [],
-        sourceKinds: ['cli', 'vscode', 'exec', 'appServer', 'subAgent', 'subAgentReview', 'subAgentCompact',
-          'subAgentThreadSpawn', 'subAgentOther', 'unknown'],
-      });
-      if (rows.some(({ id }) => id === nativeId)) return false;
-    }
-    // A restored rollout may be present before Codex has indexed it.
-    for (const folder of ['sessions', 'archived_sessions']) {
-      const directory = join(this.config.codexHome, folder);
-      const entries = await readdir(directory, { recursive: true }).catch((error) => {
-        if (error.code === 'ENOENT' && error.path === directory) return [];
-        throw error;
-      });
-      if (entries.some((path) => rolloutRemoval(basename(path), null)?.nativeId === nativeId)) return false;
-    }
-    return true;
-  }
-
-  async deleteThread(nativeId, { sourceThreadId = null, canApply = () => true } = {}) {
-    await this.#connect();
-    try {
-      if (sourceThreadId === null) await this.requireLocalThread(nativeId);
-      else await this.requireT3TranscriptOwnership(nativeId, sourceThreadId);
-      if (!canApply()) return false;
-      await this.#send('thread/delete', { threadId: nativeId });
-    } catch (error) {
-      // An attempt can be replayed after the source deletion succeeded and before T3 saved its acknowledgement.
-      if (error.rpcMessage === 'no rollout found for thread id ' + nativeId) return canApply();
-      if (error.rpcMessage !== 'thread not loaded: ' + nativeId) throw error;
-      if (!canApply()) return false;
-      if (!await this.#deletionTargetAbsent(nativeId)) throw error;
-      return canApply();
-    }
-    return true;
-  }
-
   async hasNativeThread(nativeId) {
     await this.#connect();
     try {
@@ -3024,7 +2369,7 @@ export class CodexHistoryReader {
     return null;
   }
 
-  async read(thread, paired, transcriptSource, whole = false) {
+  async read(thread, paired, transcriptSource, whole = false, after = null) {
     this.#readTurns.delete(thread.id);
     const previous = paired && !whole ? this.#observedTurns.get(thread.id) : undefined;
     const incremental = await this.#turnsSince(thread, previous).catch(() => null);
@@ -3043,7 +2388,13 @@ export class CodexHistoryReader {
       excluded ??= await importedTranscriptTurns(thread, transcriptSource, this.config.codexHome);
     }
     this.#readTurns.set(thread.id, { anchor, inode: thread.inode, rollout: thread.rollout, size: thread.size, version: thread.version, excluded });
-    const messages = turns.flatMap((turn) => excluded?.has(turn.id) ? [] : turn.items.flatMap((item) => {
+    const eligibleTurns = after === null ? turns : turns.filter((turn) => {
+      const firstUser = turn.items.find((item) => item.type === 'userMessage');
+      return (firstUser?.startedAtMs ?? (turn.startedAt ?? thread.createdAt) * 1000) >= after;
+    });
+    const originalTurns = eligibleTurns.filter((turn) => !excluded?.has(turn.id) &&
+      (transcriptSource === undefined || turn.status !== 'inProgress'));
+    const messages = originalTurns.flatMap((turn) => turn.items.flatMap((item) => {
       const user = item.type === 'userMessage';
       if (!user && item.type !== 'agentMessage') return [];
       if (!user && turn.status === 'inProgress' && !item.completedAtMs) return [];

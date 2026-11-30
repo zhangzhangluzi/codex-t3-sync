@@ -1,9 +1,8 @@
-#include <CoreServices/CoreServices.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
-#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,57 +76,6 @@ static int hold_transcript_writer(const char *home, const char *thread) {
     return bytes == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-static void collect_removals(ConstFSEventStreamRef stream, void *context, size_t count,
-                             void *paths, const FSEventStreamEventFlags flags[],
-                             const FSEventStreamEventId ids[]) {
-    (void)stream;
-    const char *root = context;
-    const size_t root_length = strlen(root);
-    char **names = paths;
-    int history_done = 0;
-
-    for (size_t i = 0; i < count; ++i) {
-        if ((flags[i] & kFSEventStreamEventFlagHistoryDone) != 0) history_done = 1;
-        const FSEventStreamEventFlags dropped =
-            kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped |
-            kFSEventStreamEventFlagEventIdsWrapped;
-        if ((flags[i] & dropped) != 0 ||
-            (flags[i] & kFSEventStreamEventFlagMustScanSubDirs) != 0) {
-            printf("gap\t%" PRIu64 "\n", ids[i]);
-        }
-        const FSEventStreamEventFlags removed_file =
-            kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemIsFile;
-        if ((flags[i] & removed_file) != removed_file ||
-            strncmp(names[i], root, root_length) != 0 || names[i][root_length] != '/') {
-            continue;
-        }
-
-        const char *relative = names[i] + root_length + 1;
-        if (strncmp(relative, "sessions/", sizeof("sessions/") - 1) != 0 &&
-            strncmp(relative, "archived_sessions/", sizeof("archived_sessions/") - 1) != 0) {
-            continue;
-        }
-
-        const char *filename = strrchr(relative, '/') + 1;
-        if (strncmp(filename, "rollout-", sizeof("rollout-") - 1) != 0 ||
-            strspn(filename, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.:+") != strlen(filename)) {
-            continue;
-        }
-
-        printf("%" PRIu64 "\t%s\n", ids[i], filename);
-    }
-    if (history_done) puts("ready");
-    fflush(stdout);
-}
-
-static void parent_pipe_ready(void *context) {
-    (void)context;
-    char byte;
-    if (read(STDIN_FILENO, &byte, sizeof(byte)) == 0) {
-        exit(EXIT_SUCCESS);
-    }
-}
-
 static int decode_codex_image(void) {
     const size_t limit = 10 * 1024 * 1024;
     UInt8 *bytes = malloc(limit + 1);
@@ -176,41 +124,5 @@ int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--hold-transcript-writer") == 0) {
         return hold_transcript_writer(argv[2], argv[3]);
     }
-    if (argc == 2 && strcmp(argv[1], "--checkpoint") == 0) {
-        printf("%" PRIu64 "\n", FSEventsGetCurrentEventId());
-        return EXIT_SUCCESS;
-    }
-
-    if (argc != 3 || strspn(argv[2], "0123456789") != strlen(argv[2]) || argv[2][0] == '\0') {
-        return EXIT_FAILURE;
-    }
-    errno = 0;
-    const FSEventStreamEventId since = strtoull(argv[2], NULL, 10);
-    if (errno != 0 || since == 0 || since == kFSEventStreamEventIdSinceNow) {
-        return EXIT_FAILURE;
-    }
-
-    char *root = realpath(argv[1], NULL);
-    if (root == NULL) return EXIT_FAILURE;
-    CFStringRef path = CFStringCreateWithCString(NULL, root, kCFStringEncodingUTF8);
-    if (path == NULL) return EXIT_FAILURE;
-    const void *paths[] = { path };
-    CFArrayRef roots = CFArrayCreate(NULL, paths, 1, &kCFTypeArrayCallBacks);
-    if (roots == NULL) return EXIT_FAILURE;
-    FSEventStreamContext context = { .version = 0, .info = root };
-    FSEventStreamRef stream = FSEventStreamCreate(NULL, collect_removals, &context, roots, since, 0.25,
-        kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
-    CFRelease(roots);
-    CFRelease(path);
-    if (stream == NULL) return EXIT_FAILURE;
-
-    dispatch_queue_t queue = dispatch_get_main_queue();
-    FSEventStreamSetDispatchQueue(stream, queue);
-    if (!FSEventStreamStart(stream)) return EXIT_FAILURE;
-
-    dispatch_source_t parent = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, queue);
-    if (parent == NULL) return EXIT_FAILURE;
-    dispatch_source_set_event_handler_f(parent, parent_pipe_ready);
-    dispatch_activate(parent);
-    dispatch_main();
+    return EXIT_FAILURE;
 }

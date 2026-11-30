@@ -44,19 +44,19 @@ for name in ('createDeterministicAttachmentId', 'chatAttachmentStableKey', 'atta
         raise ValueError(f'T3 attachment export changed for {name}')
     asset_exports.append(f'{matches[0]} as sync_{name}')
 source = (entry + '\nimport { join as syncJoinPath } from "node:path";\n' +
-          'import { CodexChangeMonitor, CodexDeletionEvents, CodexHistoryReader, createCodexStandbyBridge, hashSyncKey, isMirroredBrowserItem, '
-          'isMirroredBrowserMessage, missingMessages, readCodexArchiveState, readCodexSyncConfig, '
-          'codexDeletionWindow, codexDeletionWatchScope, codexDesktopWorkspaceRoot, codexSyncNamedProjectRoot, '
-          'codexDirectoryChanging, codexDirectoryMatches, codexDesktopHomeMatches, '
-          'openCodexDesktopFolders, readCodexDesktopProjectRoots, readCodexSyncControls, readCodexSyncLastChange, '
-          'removeCodexDesktopFolderProject, codexFolderProjectRemovalConfirmed, readCodexReviewRequests, finishCodexReviewRequest, '
+          'import { CodexChangeMonitor, CodexHistoryReader, createCodexStandbyBridge, hashSyncKey, '
+          'missingMessages, readCodexSyncConfig, '
+          'codexDesktopWorkspaceRoot, codexSyncNamedProjectRoot, newT3ProjectFolderIdentity, openNewCodexDesktopProject, '
+          'codexDirectoryChanging, codexDirectoryMatches, '
+          'readCodexDesktopProjectRoots, readCodexSyncControls, readCodexSyncLastChange, '
+          'readCodexReviewRequests, finishCodexReviewRequest, '
           'codexProjectContainsDirectory, resolveProjectAssignmentTarget, setCodexThreadLookup, '
-          'isOrcaBotWorkspace, readOrcaBotConversation, resemblesOrcaBotKickoff, requestTrustedCodexDesktopFolder, '
+          'isOrcaBotWorkspace, readOrcaBotConversation, resemblesOrcaBotKickoff, '
           'readT3TranscriptReceipts, t3TranscriptNativeId, t3TranscriptScreenshots, t3TranscriptTotals, writeT3TranscriptRollout, '
           'captureCodexInboundImage, checkCodexInboundImageFile, codexInboundImageId, codexInboundImageProof, codexImagePath, codexImageSourceStamp, '
           'codexHistoryImageRecovery, codexImageHistoryFiles, codexImageRolloutId, matchesLegacyCodexImageMessage, '
           'dropCodexImageCapture, dropSelectedCodexImage, readCodexImageCapture, readSelectedCodexImage, saveCodexImageCapture, '
-          'persistCodexInboundImage, matchesCodexInboundImage, syncThreadTitle, trustNewT3ProjectFolders, watchT3DatabaseWrites, writeCodexSyncState } '
+          'persistCodexInboundImage, matchesCodexInboundImage, syncThreadTitle, watchT3DatabaseWrites, writeCodexSyncState } '
           'from "./codex-sync-source.mjs";\n' +
           'import { ' + ', '.join(asset_exports) + f' }} from "./{asset_module.name}";\n' + body)
 replace_once('const V2ThreadStartParams = Struct({\n',
@@ -85,9 +85,6 @@ replace_once('\tconst ceiling = settingsService.managedPolicy?.limits?.maxRuntim
              '\tconst ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;\n'
              '\tyield* startCodexHistorySync({ orchestrator, projects, eventSink, idAllocator, runtimes, threadCommands, settingsService });\n'
              '\treturn {\n\t\timportRecentAgentThreads:')
-# Keep automatic deletion scoped to the imported copy, with the regular T3 command and purge.
-replace_once('const dispatchWithReceipt = fnUntraced(function* (command) {',
-             'const dispatchWithReceipt = fnUntraced(function* (command, options) {')
 replace_once('\t\tif (isSome(existingReceipt)) return yield* replayCommandReceipt(command, existingReceipt.value);\n'
              '\t\tif ((yield* DispatchModeLimit) !== void 0) {',
              '\t\tif (isSome(existingReceipt)) return yield* replayCommandReceipt(command, existingReceipt.value);\n'
@@ -106,35 +103,6 @@ replace_once('\t\tif (isSome(existingReceipt)) return yield* replayCommandReceip
 replace_once('\t\tif (!(yield* projectionStore.canStartQueuedRun(threadId))) return;',
              '\t\tif (!(yield* projectionStore.canStartQueuedRun(threadId))) return;\n'
              '\t\tif ((yield* checkCodexThreadDirectory(threadId)) !== null) return;')
-replace_once('command.threadId, liveSideChatIds(command.threadId).pipe(flatMap((sideChatIds)',
-             'command.threadId, (options?.cascadeSideChats === false ? succeed([]) : liveSideChatIds(command.threadId)).pipe(flatMap((sideChatIds)')
-# Clear a legacy settle marker in the same native unarchive event.
-unarchive = re.search(r'\t{4}case "thread\.unarchive": return \{\n\t{5}\.\.\.thread,\n'
-                      r'\t{5}archivedAt: null,\n\t{5}updatedAt: (now\$\d+)\n\t{4}\};', source)
-if unarchive is None:
-    raise ValueError('T3 unarchive handler changed')
-replace_once(unarchive[0],
-             '\t\t\t\tcase "thread.unarchive": {\n'
-             '\t\t\t\t\tconst mirroredRestore = codexArchiveRestoreThreads.has(thread.id) || '
-             '(codexArchiveRestorePrefix !== null && thread.id.startsWith(codexArchiveRestorePrefix));\n'
-             '\t\t\t\t\tconst clearSettled = (command.clearSettledOnRestore === true || mirroredRestore) && '
-             '(thread.settledAt !== null || thread.settledOverride === "settled");\n'
-             '\t\t\t\t\treturn {\n'
-             '\t\t\t\t\t\t...thread,\n'
-             '\t\t\t\t\t\tarchivedAt: null,\n'
-             '\t\t\t\t\t\t...(clearSettled ? { settledOverride: "active", settledAt: null, unsettledAt: ' + unarchive[1] + ' } : {}),\n'
-             '\t\t\t\t\t\tupdatedAt: ' + unarchive[1] + '\n'
-             '\t\t\t\t\t};\n'
-             '\t\t\t\t}')
-# Carry an explicit client deletion into the T3 EventSink transaction.
-replace_once('\t\t\tcommandType: command.type,\n'
-             '\t\t\tacceptedAt,\n'
-             '\t\t\tevents: cancelledTask === void 0 ? plan.events',
-             '\t\t\tcommandType: command.type,\n'
-             '\t\t\tacceptedAt,\n'
-             '\t\t\t...(command.type === "thread.delete" && command.onlyIfUnused !== true && '
-             'command.syncCodexDeletion === true ? { codexDeletionScope: codexClientDeletionScope() ?? void 0 } : {}),\n'
-             '\t\t\tevents: cancelledTask === void 0 ? plan.events')
 # The local project sync can also set the managed folder shown by T3's New Project action.
 replace_once('\tconst namedProjectsRoot = path.resolve(config.baseDir, "projects");',
              '\tconst namedProjectsRoot = readCodexSyncConfig()?.t3NewProjectsRoot ?? path.resolve(config.baseDir, "projects");')
@@ -152,6 +120,12 @@ replace_once('\t\tnamedProjectsRoot,\n\t\tcreateNamedProject',
              '\t\tget namedProjectsRoot() {\n'
              '\t\t\ttry { return codexSyncNamedProjectRoot(namedProjectsRoot); } catch { return namedProjectsRoot; }\n'
              '\t\t},\n\t\tcreateNamedProject')
+replace_once('\t\tconst workspaceRoot = yield* claimNamedFolder(input.name);',
+             '\t\tconst workspaceRoot = yield* claimNamedFolder(input.name);\n'
+             '\t\tconst syncCreatedFolderIdentity = newT3ProjectFolderIdentity(workspaceRoot);')
+replace_once('\t\t\t\tcommandId: CommandId.make(`named-project:${id}`),',
+             '\t\t\t\tcommandId: CommandId.make(syncCreatedFolderIdentity === null ? `named-project:${id}` : '
+             '`named-project:${id}:${syncCreatedFolderIdentity}`),')
 # Release a shared Codex writer through the normal, generation-checked idle unload.
 replace_once('\t\tconst fiber = yield* sleep(millis(idleTimeoutFor(entry.runtime))).pipe(andThen(unloadIdleThread({\n'
              '\t\t\tproviderSessionId,\n\t\t\tthreadId: pending.threadId,\n\t\t\tproviderThreadId,\n\t\t\tgeneration\n',
@@ -168,30 +142,11 @@ replace_once('\t\t\tif (child === "awaiting_delivery") return { retryAfterMs: id
 replace_once('\t\t\treturn yield* unloadIdleThread(input);',
              '\t\t\treturn yield* unloadIdleThread({ ...input, localCodexHandoff: false });')
 
-# These two storage operations also run in T3's regular cleanup paths.
-terminal_cleanup = re.search(r'\tconst deleteAllHistoryForThread = fn\("terminal\.deleteAllHistoryForThread"\)'
-                             r'\(function\* \(threadId\) \{\n.*?\n\t\}\);', source, flags=re.S)
-if terminal_cleanup is None:
-    raise ValueError('T3 terminal history cleanup changed')
-terminal_storage = terminal_cleanup[0].replace('\tconst deleteAllHistoryForThread', 'const deleteTerminalHistoryForThread',
-    1).replace('(threadId) {', '(fileSystem, path, logsDir, threadId) {', 1)
-terminal_storage = terminal_storage.replace('hasLegacyHistoryName(threadId) && name === legacyHistoryName(threadId)',
-    '!legacySafeThreadId(threadId).toLowerCase().startsWith("terminal_") && name === `${legacySafeThreadId(threadId)}.log`')
-replace_once(terminal_cleanup[0], '\tconst deleteAllHistoryForThread = (threadId) => deleteTerminalHistoryForThread(fileSystem, path, logsDir, threadId);')
-scheduled_cleanup = re.search(r'(\tconst deleteForThread = fn\("ScheduledTaskService\.deleteForThread"\)'
-                              r'\(function\* \(threadId\) \{\n\t\tconst removed = yield\* )(sql\.withTransaction\(gen\$1\(function\* \(\) \{\n'
-                              r'.*?DELETE FROM scheduled_task_webhook_deliveries.*?\n\t\t\}\)\))'
-                              r'(\.pipe\(mapError\(\(cause\) => taskError\("Could not delete thread\'s schedule tasks\.",)',
-                              source, flags=re.S)
-if scheduled_cleanup is None:
-    raise ValueError('T3 schedule cleanup changed')
-scheduled_storage = 'const deleteScheduledTasksForThread = (sql, threadId) => ' + scheduled_cleanup[2] + ';'
-replace_once(scheduled_cleanup[0], scheduled_cleanup[1] + 'deleteScheduledTasksForThread(sql, threadId)' + scheduled_cleanup[3])
 anchor = '\n//# sourceMappingURL='
 replace_once(anchor, '''
 const layerOfflineCodexSync = mergeAll(layerProjectService, layerEventSink, layer$92, layer$93,
     layer$98, layer$86, layer$27, layerProjectionMaintenanceProvided);
-''' + terminal_storage + '\n' + scheduled_storage + '\n' + (root / 'codex-sync-offline.fragment').read_text() +
+''' + (root / 'codex-sync-offline.fragment').read_text() +
              '\nexport { layerOfflineCodexSync, runOfflineCodexSync };\n' + anchor)
 patched_runtime = source
 
@@ -211,61 +166,8 @@ replace_once('\t\t\titems: rows,\n\t\t\tnextCursor: bounded.hasMoreHistory ? bou
              '\t\t\titems: rows.filter((row) => !isHiddenMirroredDisplayItem(row.item)),\n'
              '\t\t\tnextCursor: bounded.hasMoreHistory ? bounded.nextCursor : page.nextCursor,')
 
-# Record the exact root binding before the committed native deletion purges it.
-replace_once('\t\t\tconst outcomes = yield* applyStoredEvents(storedEvents);\n'
-             '\t\t\tyield* effectOutbox.enqueue(input.effects);\n'
-             '\t\t\tconst receipt = {',
-             '\t\t\tconst deletion = input.codexDeletionScope === void 0 ? void 0 : storedEvents.find(\n'
-             '\t\t\t\t(record) => record.event.type === "thread.deleted" && record.event.threadId === input.threadId\n'
-             '\t\t\t);\n'
-             '\t\t\tif (deletion !== void 0) {\n'
-             '\t\t\t\tconst { providerInstanceId, codexHome, afterSequence } = input.codexDeletionScope;\n'
-             '\t\t\t\tyield* sql`\n'
-             '\t\t\t\t\tINSERT OR IGNORE INTO codex_sync_pending_deletions\n'
-             '\t\t\t\t\t\t(event_sequence, thread_id, native_id, provider_instance_id, codex_home, imported_copy)\n'
-             '\t\t\t\t\tSELECT ${deletion.sequence}, thread.thread_id, pair.native_id,\n'
-             "\t\t\t\t\t\t${providerInstanceId}, ${codexHome}, CASE WHEN binding.driver = 'codex' THEN 0 ELSE 1 END\n"
-             '\t\t\t\t\tFROM orchestration_v2_projection_threads AS thread\n'
-             '\t\t\t\t\tJOIN orchestration_v2_projection_provider_threads AS binding\n'
-             '\t\t\t\t\t\tON binding.thread_id = thread.thread_id AND binding.provider_thread_id = thread.active_provider_thread_id\n'
-             '\t\t\t\t\tJOIN codex_sync_thread_pairs AS pair ON pair.thread_id = thread.thread_id\n'
-             '\t\t\t\t\t\tAND pair.codex_home = ${codexHome} AND pair.provider_instance_id = ${providerInstanceId}\n'
-             '\t\t\t\t\tLEFT JOIN codex_sync_transcript_imports AS imported ON imported.source_thread_id = pair.thread_id\n'
-             '\t\t\t\t\t\tAND imported.codex_home=pair.codex_home AND imported.native_id=pair.native_id\n'
-             '\t\t\t\t\tWHERE thread.thread_id = ${input.threadId} AND thread.deleted_at IS NULL\n'
-             '\t\t\t\t\t\tAND ${deletion.sequence} > ${afterSequence}\n'
-             '\t\t\t\t\t\tAND thread.provider_instance_id = binding.provider_instance_id\n'
-             "\t\t\t\t\t\tAND ((binding.driver = 'codex' AND binding.provider_instance_id = ${providerInstanceId}\n"
-             '\t\t\t\t\t\t\tAND pair.binding_id = binding.provider_thread_id\n'
-             "\t\t\t\t\t\t\tAND json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') = pair.native_id\n"
-             "\t\t\t\t\t\t\tAND json_extract(binding.payload_json, '$.nativeThreadRef.strength') = 'strong')\n"
-             "\t\t\t\t\t\tOR (binding.driver <> 'codex' AND pair.creation_kind = 'transcript'\n"
-             "\t\t\t\t\t\t\tAND pair.history_published = 1 AND imported.state = 'verified'))\n"
-             '\t\t\t\t\tLIMIT 1\n'
-             '\t\t\t\t`;\n'
-             '\t\t\t}\n'
-             '\t\t\tconst outcomes = yield* applyStoredEvents(storedEvents);\n'
-             '\t\t\tyield* effectOutbox.enqueue(input.effects);\n'
-             '\t\t\tconst receipt = {')
-# The offline worker claims the native durable storage cleanup effects only.
-replace_once('const PROCESS_BOUND_EFFECT_TYPES = [',
-             'const OFFLINE_CLEANUP_EFFECT_TYPES = ["provider-session.detach", "scheduled-tasks.cleanup", "terminal.cleanup", '
-             '"preview.cleanup", "attachment.cleanup", "thread-content.purge"];\nconst PROCESS_BOUND_EFFECT_TYPES = [')
-replace_once('\t\tclaimNext: fnUntraced(function* ({ workerId, excludeRestartContinuations = false, maxRunningTitleGenerations })',
-             '''\t\trecoverOfflineCleanup: sql`
-          UPDATE orchestration_v2_effect_outbox
-          SET status = 'pending', lease_owner = NULL
-          WHERE status = 'running' AND effect_type IN ${sql.in(OFFLINE_CLEANUP_EFFECT_TYPES)}
-        `,
-\t\tclaimNext: fnUntraced(function* ({ workerId, excludeRestartContinuations = false, maxRunningTitleGenerations })''')
-replace_once('claimNext: fnUntraced(function* ({ workerId, excludeRestartContinuations = false, maxRunningTitleGenerations })',
-             'claimNext: fnUntraced(function* ({ workerId, excludeRestartContinuations = false, maxRunningTitleGenerations, syncOfflineCleanupOnly = false })')
-replace_once("                AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}\n",
-             "                AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}\n"
-             "                AND ${syncOfflineCleanupOnly ? sql`candidate.effect_type IN ${sql.in(OFFLINE_CLEANUP_EFFECT_TYPES)}` : sql`1 = 1`}\n")
 patched_projection = source
 
-# Only the authenticated environment client action marks a user deletion for write-back.
 server_target, source = bundled_module('server-', 'const resumeNativeThread = fn("CodexAdapterV2.resumeNativeThread")')
 entry, body = source.split('\n', 1)
 source = entry + '\nimport { codexThreadLookup, isManagedCodexProvider, sharedT3ClientAsset } from "./codex-sync-source.mjs";\n' + body
@@ -319,11 +221,6 @@ replace_once(
     '\t\t\t\t\t\tyield* lookupCodexThread(appThreadId, threadInput.runtimePolicy?.cwd, nativeThreadId);\n'
     '\t\t\t\t\t}\n'
     '\t\t\t\t\tif (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);')
-replace_once('\tif (command.type !== "message.dispatch" && (command.type !== "queued-run.edit" || command.attachments === void 0)) return yield* threads.dispatch(command);',
-             '\tif (command.type === "thread.delete" && command.onlyIfUnused !== true) {\n'
-             '\t\treturn yield* threads.dispatch({ ...command, syncCodexDeletion: true });\n'
-             '\t}\n'
-             '\tif (command.type !== "message.dispatch" && (command.type !== "queued-run.edit" || command.attachments === void 0)) return yield* threads.dispatch(command);')
 patched_server = source
 
 cli_target, source = bundled_module('binCli-', 'const makeProjectCliRuntimeLayer =')

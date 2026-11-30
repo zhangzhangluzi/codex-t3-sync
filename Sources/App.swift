@@ -231,7 +231,7 @@ private extension SyncStatus {
         case let (left?, right?):
             return left.phase == right.phase
                 && left.actualHome == right.actualHome && left.codexHome == right.codexHome
-                && left.pairedChats == right.pairedChats && left.waitingDeletes == right.waitingDeletes
+                && left.pairedChats == right.pairedChats
                 && left.pending == right.pending && left.issues == right.issues && left.lastChangeKind == right.lastChangeKind
                 && left.reviewCount == right.reviewCount
                 && timestamp(left.lastCheckAt) == timestamp(right.lastCheckAt)
@@ -450,8 +450,6 @@ private struct SyncView: View {
             }
             return "\(count) 条"
         }
-        let deletionValue = pending?.deletions.map { "\($0) 条" }
-            ?? health.flatMap { $0.waitingDeletes > 0 ? "至少 \($0.waitingDeletes) 条" : nil }
         return VStack(alignment: .leading, spacing: 11) {
             HStack {
                 Text(health?.observerExpired == true ? "待同步 · 最后确认" : "待同步").font(.headline)
@@ -463,11 +461,7 @@ private struct SyncView: View {
             Grid(horizontalSpacing: 22, verticalSpacing: 10) {
                 GridRow {
                     pendingMetric("对话消息", messageValue)
-                    pendingMetric("归档 / 取消归档", pending?.archives.map { "\($0) 条" })
-                }
-                GridRow {
-                    pendingMetric("永久删除", deletionValue)
-                    pendingMetric("项目变更", pending?.projects.map { "\($0) 项" })
+                    pendingMetric("项目对齐", pending?.projects.map { "\($0) 项" })
                 }
                 GridRow {
                     pendingMetric("待归项目", pending?.assignments.map { "\($0) 条" })
@@ -530,27 +524,6 @@ private struct SyncView: View {
     }
 }
 
-private enum Direction: CaseIterable, Identifiable {
-    case both, toT3, toCodex, off
-    var id: Self { self }
-    var title: String {
-        switch self {
-        case .both: "双向"
-        case .toT3: "Codex → T3"
-        case .toCodex: "T3 → Codex"
-        case .off: "关闭"
-        }
-    }
-
-    init(toT3: Bool, toCodex: Bool) {
-        switch (toT3, toCodex) {
-        case (true, true): self = .both
-        case (true, false): self = .toT3
-        case (false, true): self = .toCodex
-        case (false, false): self = .off
-        }
-    }
-}
 
 private struct SyncSettingsSheet: View {
     enum Page: Hashable { case directory, options }
@@ -646,9 +619,6 @@ private struct DirectoryPanel: View {
                             .foregroundStyle(.green)
                         row("测试目录", test.directory)
                         if test.updatesT3 { Text("应用时会更新 T3 普通 Codex 的目录设置。").foregroundStyle(.secondary) }
-                        if test.change == .new || test.change == .first {
-                            Text("新配对默认关闭永久删除同步。").foregroundStyle(.secondary)
-                        }
                     }.font(.callout)
                 }
                 if let message = model.directoryMessage {
@@ -758,17 +728,6 @@ private struct SettingsPanel: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
 
-            GroupBox("对话") {
-                VStack(alignment: .leading, spacing: 9) {
-                    direction("归档和取消归档", toT3: \.archiveToT3, toCodex: \.archiveToCodex)
-                    direction("永久删除", toT3: \.deleteToT3, toCodex: \.deleteToCodex)
-                    Toggle("在 Codex 删除其他模型副本时，永久删除 T3 原对话", isOn: Binding(
-                        get: { draft.deleteImportedSource == true }, set: { draft.deleteImportedSource = $0 }))
-                    Text("重新开启删除同步后，完成下一轮检查时生效。")
-                        .font(.callout).foregroundStyle(.secondary)
-                }.padding(.vertical, 4)
-            }
-
             GroupBox("项目") {
                 VStack(alignment: .leading, spacing: 9) {
                     HStack {
@@ -780,12 +739,11 @@ private struct SettingsPanel: View {
                         Spacer()
                         Button("选择文件夹…", action: chooseFolder)
                     }
-                    Toggle("同步 T3 新建项目到 Codex", isOn: $draft.projectAdd)
+                    Toggle("按目录双向对齐新增项目", isOn: $draft.projectAdd)
                         .disabled(model.status?.supportsProjects != true)
-                    Toggle("同步 T3 移除项目到 Codex", isOn: $draft.projectRemove)
-                        .disabled(model.status?.supportsProjects != true)
-                    Toggle("自动信任此目录下新建的项目", isOn: $draft.autoTrust)
-                        .disabled(!draft.projectAdd || draft.projectRoot == nil)
+                    if draft.projectAdd, let trust = draft.newProjectTrust, trust.root == draft.projectRoot {
+                        Text("自动信任 T3 在此目录中新建的项目").font(.callout).foregroundStyle(.secondary)
+                    }
                 }.padding(.vertical, 4)
             }
 
@@ -819,13 +777,8 @@ private struct SettingsPanel: View {
         do {
             let settings = try JSONDecoder().decode(SyncPortableSettings.self, from: Data(contentsOf: file))
             guard settings.format == 1 else { throw SyncError("设置文件版本不受支持。") }
-            draft.archiveToT3 = settings.archiveToT3
-            draft.archiveToCodex = settings.archiveToCodex
-            draft.deleteToT3 = settings.deleteToT3
-            draft.deleteToCodex = settings.deleteToCodex
             if model.status?.supportsProjects == true {
                 draft.projectAdd = settings.projectAdd
-                draft.projectRemove = settings.projectRemove
             }
             if let syncAtLogin = settings.syncAtLogin { preferences.syncAtLogin = syncAtLogin }
             if let notify = settings.notifyOnFailure { preferences.notifyOnFailure = notify }
@@ -834,23 +787,6 @@ private struct SettingsPanel: View {
                 ?? "请核对上述同步方向，再保存设置。"
         } catch {
             importFeedback = error.localizedDescription
-        }
-    }
-
-    private func direction(_ label: String, toT3: WritableKeyPath<SyncControls, Bool>,
-                           toCodex: WritableKeyPath<SyncControls, Bool>) -> some View {
-        HStack {
-            Text(label)
-            Spacer()
-            Picker(label, selection: Binding(
-                get: { Direction(toT3: draft[keyPath: toT3], toCodex: draft[keyPath: toCodex]) },
-                set: { selected in
-                    draft[keyPath: toT3] = selected == .both || selected == .toT3
-                    draft[keyPath: toCodex] = selected == .both || selected == .toCodex
-                }
-            )) {
-                ForEach(Direction.allCases) { value in Text(value.title).tag(value) }
-            }.labelsHidden().frame(width: 136)
         }
     }
 
@@ -1111,6 +1047,12 @@ enum Entry {
             case ["--update-engine"]:
                 try service.repair()
                 print("同步组件已就绪")
+            case let arguments where arguments.count == 2 && arguments[0] == "--configure-project-sync":
+                try service.configureProjectSync(root: arguments[1])
+                print("已保存新项目目录和对话写入起点")
+            case let arguments where arguments.count == 2 && arguments[0] == "--trust-new-t3-projects-in":
+                try service.enableNewT3ProjectTrust(in: arguments[1])
+                print("已启用该目录内 T3 新建项目的自动信任")
             case let arguments where arguments.count == 2 && arguments[0] == "--verify-engine":
                 try service.verifyEngine(at: URL(fileURLWithPath: arguments[1], isDirectory: true))
                 print("同步组件校验通过")

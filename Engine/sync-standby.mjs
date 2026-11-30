@@ -1,8 +1,7 @@
 import { lstatSync, readFileSync, readdirSync, watch } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import {
-  CodexDeletionEvents, codexDeletionWatchScope, codexDirectoryChanging, codexDirectoryMatches, codexImageRolloutId, readCodexSyncConfig,
-  readCodexSyncControls, watchT3DatabaseWrites, writeCodexSyncState,
+  codexDirectoryMatches, codexImageRolloutId, readCodexSyncConfig, watchT3DatabaseWrites, writeCodexSyncState,
 } from './codex-sync-source.mjs';
 
 const rolloutPath = /^(sessions|archived_sessions)\/(?:[^/]+\/)*rollout-[^/]+\.jsonl$/;
@@ -66,9 +65,6 @@ export class StandbyMonitor {
   #signature;
   #hint = false;
   #config;
-  #deletions;
-  #deletionKey;
-  #deletionGeneration;
   #rollouts = [];
   #known = new Set();
   #attachments = [];
@@ -81,7 +77,6 @@ export class StandbyMonitor {
   #nextFolders = 0;
   #folderOffset = 0;
   #discovered = [];
-  #deletionCopies = false;
   #journalDirty = false;
   #checked = 0;
 
@@ -167,62 +162,8 @@ export class StandbyMonitor {
     this.#discovered = [];
     for (const index of this.#indexes.values()) index.close();
     this.#indexes.clear();
-    await this.#closeDeletions();
     this.#signature = undefined;
     this.#mark();
-  }
-
-  async #closeDeletions() {
-    const previous = this.#deletions;
-    this.#deletions = undefined;
-    this.#deletionKey = undefined;
-    this.#deletionGeneration = undefined;
-    this.#deletionCopies = false;
-    await previous?.close();
-  }
-
-  async #deletionEvents(scope) {
-    const config = this.#config;
-    if (config === null || config.codexHome !== scope.home || codexDirectoryChanging(config) || !codexDirectoryMatches(config)) {
-      throw new Error('The sync deletion scope is unavailable');
-    }
-    const current = readCodexSyncControls(config);
-    const expected = codexDeletionWatchScope(current, scope.copies === true);
-    if (expected?.floor !== scope.floor || expected.epoch !== scope.epoch) {
-      throw new Error('The sync deletion activation window changed');
-    }
-    const key = JSON.stringify([config.configurationRevision, scope.home, scope.floor, scope.epoch]);
-    if (this.#deletionKey !== key) {
-      await this.#closeDeletions();
-      this.#deletions = new CodexDeletionEvents({ ...config, deleteFromEventId: scope.floor, deletionEpoch: scope.epoch });
-      this.#deletionKey = key;
-      this.#deletionGeneration = 0;
-    }
-    this.#deletionCopies = scope.copies === true;
-    return this.#deletions;
-  }
-
-  async #checkDeletions() {
-    if (!this.#deletions) return;
-    const config = this.#config;
-    if (!codexDirectoryMatches(config) || codexDirectoryChanging(config)) {
-      await this.#closeDeletions();
-      return;
-    }
-    let controls;
-    try { controls = readCodexSyncControls(config); } catch {}
-    const scope = controls && codexDeletionWatchScope(controls, this.#deletionCopies);
-    // Preserve the evidence already collected during a temporary settings fault.
-    if (controls && (scope?.floor !== this.#deletions.config.deleteFromEventId ||
-        scope.epoch !== this.#deletions.config.deletionEpoch)) {
-      await this.#closeDeletions();
-      return;
-    }
-    const { generation } = await this.#deletions.observe(controls?.deleteImportedSource ? controls.deleteImportedAfter : null);
-    if (this.#deletionGeneration !== generation) {
-      this.#deletionGeneration = generation;
-      this.#mark();
-    }
   }
 
   #discover(root) {
@@ -312,7 +253,6 @@ export class StandbyMonitor {
     if (!force && !this.#hint && Date.now() - this.#lastProbe < 1500) return this.generation;
     this.#lastProbe = Date.now();
     await this.#configure();
-    await this.#checkDeletions();
     const hinted = this.#hint;
     this.#hint = false;
     const signature = JSON.stringify(this.#pathsSignature());
@@ -357,27 +297,6 @@ export class StandbyMonitor {
           }
           return observed;
         }
-        case 'deletionIdle':
-          return (await (await this.#deletionEvents(message.scope)).observe(message.scope.copyFloor)).idle;
-        case 'deletionPoll': {
-          const events = await this.#deletionEvents(message.scope);
-          const root = this.#config.codexHome;
-          const origins = message.origins.filter(({ rollout }) => rolloutPath.test(relative(root, rollout)));
-          const records = new Map(origins.map(({ native_id, rollout, inode }) =>
-            [native_id, { rollout, inode, originator: 'T3 Code' }]));
-          const pending = await events.poll(origins, records, message.scope.copyFloor);
-          return { ready: events.ready, gap: events.gap,
-            events: pending.map((event) => ({ ...event, id: event.id?.toString() ?? null })) };
-        }
-        case 'deletionCheckpoint': {
-          const events = await this.#deletionEvents(message.scope);
-          if (message.gap !== null) events.acknowledgeGap(message.gap);
-          for (const event of message.acknowledged) {
-            events.acknowledge({ ...event, id: event.id === null ? null : BigInt(event.id) });
-          }
-          await events.checkpoint();
-          return null;
-        }
         default:
           throw new Error('Unknown sync supervisor request');
       }
@@ -390,7 +309,6 @@ export class StandbyMonitor {
       this.#events.clear();
       this.t3Database.close();
       for (const index of this.#indexes.values()) index.close();
-      await this.#closeDeletions();
       await this.#save();
     });
   }

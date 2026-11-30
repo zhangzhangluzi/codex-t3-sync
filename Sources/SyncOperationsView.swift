@@ -9,7 +9,6 @@ struct SyncOperationsView: View {
     @State private var section: String
     @State private var category = "all"
     @State private var direction = "all"
-    @State private var selected: SyncReview?
     @State private var selectedImage: SyncInboundImageTask?
     @State private var submitting = Set<String>()
     @State private var requested = [String: String]()
@@ -85,31 +84,18 @@ struct SyncOperationsView: View {
             var observedHealth: Int64?
             while !Task.isCancelled {
                 let heartbeat = service.menuHealth()?.updatedAt
-                let awaitingReview = details?.reviews.contains { item in
-                    requested[item.id].map { $0 != item.requestId } ?? false
-                } ?? false
                 let awaitingAssignment = details?.assignments.contains { item in
                     requested[item.id].map { $0 != item.requestId } ?? false
                 } ?? false
                 let awaitingImage = details?.inboundImages.contains { item in
                     requested[item.id].map { $0 != item.requestId } ?? false
                 } ?? false
-                if details == nil || heartbeat == nil || heartbeat != observedHealth || awaitingReview || awaitingAssignment || awaitingImage {
+                if details == nil || heartbeat == nil || heartbeat != observedHealth || awaitingAssignment || awaitingImage {
                     await refresh()
                     observedHealth = heartbeat
                 }
                 try? await Task.sleep(for: .seconds(3))
             }
-        }
-        .alert("同步这条永久删除？", isPresented: Binding(
-            get: { selected != nil }, set: { if !$0 { selected = nil } }
-        ), presenting: selected) { item in
-            Button("确认永久删除", role: .destructive) {
-                if let details { submit(item, action: .delete, details: details) }
-            }
-            Button("取消", role: .cancel) {}
-        } message: { item in
-            Text("将在 \(item.kind == "t3Deletion" ? "Codex" : "T3") 永久删除「\(item.title ?? "这条对话")」。")
         }
         .sheet(item: $selectedImage) { item in
             if let details {
@@ -126,8 +112,6 @@ struct SyncOperationsView: View {
             Picker("类型", selection: $category) {
                 Text("全部").tag("all")
                 Text("消息").tag("messages")
-                Text("归档").tag("archive")
-                Text("删除").tag("delete")
                 Text("项目").tag("project")
                 Text("项目归属").tag("assignment")
                 Text("T3 对话同步").tag("transcript")
@@ -194,25 +178,6 @@ struct SyncOperationsView: View {
             Text(item.title ?? item.label).font(.headline).lineLimit(2)
             Text([item.direction, date(item.occurredAt), item.title == nil ? nil : item.label]
                 .compactMap { $0 }.joined(separator: " · ")).foregroundStyle(.secondary).font(.callout)
-            if let id = requested[item.id], id != item.requestId {
-                Text("后台正在核对").font(.callout).foregroundStyle(.secondary)
-            } else if let result = item.resultLabel {
-                Text(result).font(.callout).foregroundStyle(.secondary)
-            }
-            HStack {
-                Button("重新核对") { submit(item, action: .recheck, details: details) }
-                if item.kind == "archiveConflict" {
-                    Button("以 T3 为准") { submit(item, action: .archivePreferT3, details: details) }
-                    Button("以 Codex 为准") { submit(item, action: .archivePreferCodex, details: details) }
-                } else if item.kind != "deletionGap" && item.kind != "projectFolder" {
-                    Button("保留现有副本") { submit(item, action: .keep, details: details) }
-                }
-                if item.isDeletion {
-                    Button("我已手动处理") { submit(item, action: .handled, details: details) }
-                    Button("永久删除…") { selected = item }.foregroundStyle(.red)
-                }
-            }
-            .disabled(submitting.contains(item.id) || (requested[item.id] != nil && requested[item.id] != item.requestId))
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
@@ -264,11 +229,6 @@ struct SyncOperationsView: View {
             feedbackError = true
             feedback = error.localizedDescription
         }
-    }
-
-    private func submit(_ item: SyncReview, action: SyncReviewAction, details: SyncOperationDetails) {
-        let service = self.service
-        submit(item.id) { try service.requestReview(item, action: action, home: details.home, revision: details.revision) }
     }
 
     private func submit(_ item: SyncProjectAssignment, action: SyncReviewAction, details: SyncOperationDetails) {
