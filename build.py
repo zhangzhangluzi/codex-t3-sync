@@ -14,7 +14,7 @@ import tempfile
 
 root = Path(__file__).resolve().parent
 build = root / 'build'
-version = '1.9.2'
+version = '1.9.3'
 name = 'Codex T3 Sync'
 t3 = Path('/Applications/T3 Code (Beta).app/Contents')
 bundle_id = 'com.toptopi.codex-t3-sync.app'

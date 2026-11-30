@@ -884,6 +884,7 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     /// Last values read by the background refresh; menu and notification code never reads files on the main thread.
     private var menuPreferences: SyncPreferences?
     private var preferenceObserver: AnyCancellable?
+    private var showsInDock = true
     private var failureKey: String?
     private var failureSince: Date?
     private let service = SyncService()
@@ -912,11 +913,17 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func applyVisibility(_ preferences: SyncPreferences) {
-        let policy: NSApplication.ActivationPolicy = preferences.showInDock ? .regular : .accessory
+        showsInDock = preferences.showInDock
+        updateDockIcon()
+        statusItem?.isVisible = preferences.showInMenuBar
+    }
+
+    /// With 在程序坞显示 off, the Dock icon stays while the panel is open and goes away when the panel is closed.
+    private func updateDockIcon() {
+        let policy: NSApplication.ActivationPolicy = showsInDock || panel != nil ? .regular : .accessory
         if NSApp.activationPolicy() != policy {
             NSApp.setActivationPolicy(policy)
         }
-        statusItem?.isVisible = preferences.showInMenuBar
     }
 
     @objc private func reopenPanel(_ notification: Notification) {
@@ -941,6 +948,8 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         guard let window = notification.object as? NSWindow, window === panel else { return }
         model.stopPolling()
         panel = nil
+        // Leave the Dock after AppKit has finished closing the window.
+        DispatchQueue.main.async { [weak self] in self?.updateDockIcon() }
     }
 
     @objc private func showPanel() {
@@ -961,6 +970,7 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             window.setContentSize(contentSize)
             window.center()
             panel = window
+            updateDockIcon()
         }
         if panel?.isMiniaturized == true { panel?.deminiaturize(nil) }
         if #available(macOS 14, *) { NSApp.activate() }
