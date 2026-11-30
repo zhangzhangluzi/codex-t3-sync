@@ -245,7 +245,7 @@ runtime_patch.prepend('import { join as syncJoinPath } from "node:path";\n' +
           'codexDesktopWorkspaceRoot, codexSyncNamedProjectRoot, newT3ProjectFolderIdentity, openNewCodexDesktopProject, '
           'codexDirectoryChanging, codexDirectoryMatches, '
           'readCodexDesktopProjectRoots, readCodexSyncControls, readCodexSyncLastChange, '
-          'readCodexReviewRequests, finishCodexReviewRequest, '
+          'readCodexReviewRequests, finishCodexReviewRequest, pruneDeletedConversationBackups, '
           'codexProjectContainsDirectory, resolveProjectAssignmentTarget, setCodexThreadLookup, '
           'isOrcaBotWorkspace, readOrcaBotConversation, resemblesOrcaBotKickoff, '
           'readT3TranscriptReceipts, t3TranscriptNativeId, t3TranscriptScreenshots, t3TranscriptTotals, writeT3TranscriptRollout, '

@@ -286,6 +286,8 @@ private func syncResultLabel(_ code: String) -> String {
     case "threadUnlocked": "已恢复续接原会话"
     case "historyRestored": "会话已回补"
     case "historyRestorePresent": "已找到对应会话"
+    case "deletedInCodex": "已在 Codex 删除"
+    case "deletedInT3": "已在 T3 删除"
     case "historyRestoreIndexing": "正在回补并核对会话"
     case "historyRestoreReadback": "回补后尚未能确认会话，请刷新核对"
     case "historyRestoreSourceChanged": "现存会话已变化，请刷新后再试"

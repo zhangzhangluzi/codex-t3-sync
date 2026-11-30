@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, existsSync, lstatSync, readFileSync, realpathSync, statSync, watch } from 'node:fs';
-import { link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -970,6 +970,7 @@ export function readCodexSyncConfig() {
   config.healthPath = path + '.health';
   config.directoryChangePath = path + '.directory-change';
   config.reviewRequestsPath = join(dirname(path), 'review-requests');
+  config.deletedConversationsPath = join(dirname(path), 'deleted-codex-conversations');
   config.transcriptImportsPath = join(dirname(path), 'transcript-imports');
   config.inboundImagesPath = join(dirname(path), 'inbound-images');
   config.preferencesPath = join(dirname(path), 'application-preferences.json');
@@ -1087,6 +1088,21 @@ export async function readCodexReviewRequests(config) {
     }
   }
   return requests.sort((left, right) => left.createdAt - right.createdAt);
+}
+
+// Removes backup folders of deleted Codex conversations after 30 days.
+export async function pruneDeletedConversationBackups(config) {
+  const folder = config.deletedConversationsPath;
+  const cutoff = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+  const days = await readdir(folder, { withFileTypes: true }).catch((error) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  for (const day of days) {
+    if (day.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(day.name) && day.name < cutoff) {
+      await rm(join(folder, day.name), { recursive: true, force: true });
+    }
+  }
 }
 
 export async function finishCodexReviewRequest(config, name) {
@@ -2556,6 +2572,31 @@ export class CodexHistoryReader {
       throw new Error('The conversation rollout cannot be verified inside its bound Codex directory');
     }
     return thread;
+  }
+
+  // Deletes a Codex conversation after copying its rollout to a dated backup folder.
+  // Returns false when Codex no longer has it.
+  async deleteThread(nativeId, backupFolder) {
+    let thread;
+    try {
+      thread = await this.requireLocalThread(nativeId);
+    } catch (error) {
+      if (!await this.hasNativeThread(nativeId)) return false;
+      throw error;
+    }
+    const folder = join(backupFolder, new Date().toISOString().slice(0, 10));
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    await copyFile(thread.path, join(folder, basename(thread.path)), constants.COPYFILE_EXCL).catch((error) => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    try {
+      await this.#send('thread/delete', { threadId: nativeId });
+    } catch (error) {
+      if (error.rpcMessage === 'no rollout found for thread id ' + nativeId) return false;
+      if (await this.hasNativeThread(nativeId)) throw error;
+    }
+    this.forgetObserved(nativeId);
+    return true;
   }
 
   async hasNativeThread(nativeId) {

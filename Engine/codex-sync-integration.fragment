@@ -2851,10 +2851,58 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		const underReview = new Set();
 		const nowMs = Date.now();
 		let matched = 0;
+		// Deletions follow the other side. Many Codex conversations missing at once more likely means a
+		// folder problem than deliberate deletions, so those stay under 待核对 instead.
+		const codexDeleted = pairs.filter((pair) => pair.t3_id && pair.deleted_at === null && missing.has(pair.native_id));
+		const deleteToT3 = !controls.paused && codexDeleted.length <= 3;
+		let codexDeletions = 0;
+		const closeHistoryReviews = (pair, result) => gen$1(function* () {
+			for (const item of prior) {
+				if (item.thread_id === pair.thread_id && item.native_id === pair.native_id) {
+					yield* reviewOutcome(item.id, result, item.request_id, true);
+				}
+			}
+		});
 		for (const pair of pairs) {
 			const hasT3 = Boolean(pair.t3_id && pair.deleted_at === null);
 			const source = records.get(pair.native_id);
 			if (hasT3 && source) matched += 1;
+			// Deleted in T3: delete the Codex conversation too, after keeping a backup copy for 30 days.
+			if (pair.t3_id && pair.deleted_at !== null && source && !controls.paused && codexDeletions < 10) {
+				codexDeletions += 1;
+				const deleted = yield* getSource(() => reader.deleteThread(pair.native_id, config.deletedConversationsPath)).pipe(
+					catchCause(() => {
+						note("delete", "codexDeleteRetry");
+						return report("Could not delete the Codex conversation of a deleted T3 chat").pipe(as(null));
+					}));
+				if (deleted !== null) {
+					yield* closeHistoryReviews(pair, "deletedInCodex");
+					if (deleted) yield* changed("delete", "toCodex", source.name ?? pair.title);
+					continue;
+				}
+			}
+			// Deleted in Codex: delete the T3 chat too, unless it is running.
+			if (hasT3 && missing.has(pair.native_id) && deleteToT3) {
+				const busy = yield* sql`
+					SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ${pair.thread_id}
+						AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting') LIMIT 1
+				`;
+				if (busy.length === 0) {
+					const deleted = yield* orchestrator.dispatch({
+						type: "thread.delete",
+						commandId: CommandId.make("codex-sync:delete:" + hashSyncKey(JSON.stringify([pair.thread_id, pair.native_id]))),
+						threadId: ThreadId.make(pair.thread_id)
+					}, { cascadeSideChats: false }).pipe(as(true), catchCause(() => {
+						note("delete", "t3DeleteRetry");
+						return report("Could not delete the T3 chat of a deleted Codex conversation").pipe(as(false));
+					}));
+					if (deleted) {
+						yield* closeHistoryReviews(pair, "deletedInT3");
+						yield* changed("delete", "toT3", pair.title);
+						continue;
+					}
+				}
+			}
 			let kind;
 			if (hasT3 && missing.has(pair.native_id)) kind = "missingNative";
 			else if (!hasT3 && source && typeof archiveStates.get(pair.native_id) === "boolean") kind = "missingT3";
@@ -3290,6 +3338,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			if (Date.now() >= nextTerminalPrune) {
 				nextTerminalPrune = Date.now() + 6 * 3600000;
 				yield* pruneTerminalRecords;
+				yield* getSource(() => pruneDeletedConversationBackups(config)).pipe(catchCause(() => succeed(undefined)));
 			}
 		}
 		yield* processInboundImageRequests(inboundRequests, records).pipe(catchCause(() => {

@@ -559,7 +559,7 @@ struct SyncService: Sendable {
                 }
             let activity = try localRows(database: database, sql: """
                 SELECT id, kind, direction, title, occurred_at, result FROM codex_sync_activity
-                WHERE codex_home = ?1 AND provider_instance_id = ?2 AND kind NOT IN ('archive', 'delete') ORDER BY id DESC LIMIT 200
+                WHERE codex_home = ?1 AND provider_instance_id = ?2 AND kind <> 'archive' AND NOT (kind = 'delete' AND direction = 'check') ORDER BY id DESC LIMIT 200
                 """, arguments: arguments) {
                     SyncActivity(id: sqlite3_column_int64($0, 0), kind: sqliteString($0, 1) ?? "",
                                  direction: sqliteString($0, 2) ?? "", title: sqliteString($0, 3),
