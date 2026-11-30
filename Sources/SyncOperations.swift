@@ -57,12 +57,13 @@ struct SyncReview: Codable, Equatable, Identifiable, Sendable {
     let occurredAt: Int64
     let result: String?
     let requestId: String?
+    var nativeId: String? = nil
 
     var direction: String {
-        kind == "missingNative" || kind == "t3Deletion" || kind == "projectFolder" || isSessionSwitch ? "T3 → Codex" : "Codex → T3"
+        kind == "missingNative" || kind == "t3Deletion" || kind == "projectFolder" || isThreadLocked ? "T3 → Codex" : "Codex → T3"
     }
-    /// T3 needs a fresh Codex session for this paired chat; the user can allow moving the pairing to it.
-    var isSessionSwitch: Bool { kind == "sessionSwitch" }
+    /// A paired chat that cannot continue in its original Codex conversation until it is force-unlocked.
+    var isThreadLocked: Bool { kind == "threadLocked" }
     var historyDestination: String? {
         switch kind {
         case "missingNative": "Codex"
@@ -79,7 +80,7 @@ struct SyncReview: Codable, Equatable, Identifiable, Sendable {
         case "directoryConflict": "另一个目录已使用此会话 ID"
         case "archiveConflict": "两端归档状态不同，需核对后继续"
         case "projectFolder": "项目文件夹暂不可访问"
-        case "sessionSwitch": "需要改用新的 Codex 会话才能继续"
+        case "threadLocked": "原 Codex 会话续接不上，需要强制解除"
         default: "同步状态待核对"
         }
     }
@@ -87,8 +88,13 @@ struct SyncReview: Codable, Equatable, Identifiable, Sendable {
     var resultLabel: String? { result.map(syncResultLabel) }
 }
 
+struct CodexLockHolder: Equatable, Sendable {
+    let pid: Int32
+    let name: String
+}
+
 enum SyncReviewAction: String, Codable, Sendable {
-    case checkProject, repairProject, keepProject, retryTranscript, restoreHistory, allowNewSession
+    case checkProject, repairProject, keepProject, retryTranscript, restoreHistory, forceContinue
     case recheckInboundImage, repairInboundImage
 
     var isInboundImage: Bool { self == .recheckInboundImage || self == .repairInboundImage }
@@ -157,7 +163,7 @@ struct SyncActivity: Codable, Equatable, Identifiable, Sendable {
         case "assignment": "项目归属"
         case "transcript": "T3 对话同步"
         case "history": "历史会话回补"
-        case "sessionSwitch": "改用新会话"
+        case "forceContinue": "强制解除"
         case "review": "核对处理"
         default: "同步变更"
         }
@@ -274,9 +280,10 @@ func sqliteString(_ statement: OpaquePointer, _ index: Int32) -> String? {
 private func syncResultLabel(_ code: String) -> String {
     switch code {
     case "applied": "已同步"
-    case "sessionSwitchAllowed": "已允许改用新会话，请回到 T3 重新发送"
-    case "sessionSwitched": "已改用新的 Codex 会话"
-    case "sessionSwitchChanged": "对话状态已变化，请刷新后再试"
+    case "forceContinueReady": "已强制解除，请回到 T3 重新发送"
+    case "forceContinueBusy": "这条对话正在执行，结束后再解除"
+    case "forceContinueChanged": "对话状态已变化，请刷新后再试"
+    case "threadUnlocked": "已恢复续接原会话"
     case "historyRestored": "会话已回补"
     case "historyRestorePresent": "已找到对应会话"
     case "historyRestoreIndexing": "正在回补并核对会话"

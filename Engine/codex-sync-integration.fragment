@@ -152,19 +152,6 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		CREATE INDEX IF NOT EXISTS codex_sync_reviews_scope
 		ON codex_sync_reviews(codex_home, provider_instance_id, state, created_at)
 	`;
-	// A native conversation left behind by an approved switch to a new Codex session.
-	// It stays in Codex, but is never imported or merged into T3 again.
-	yield* sql`
-		CREATE TABLE IF NOT EXISTS codex_sync_retired_natives (
-			codex_home TEXT NOT NULL, provider_instance_id TEXT NOT NULL, native_id TEXT NOT NULL,
-			thread_id TEXT NOT NULL, retired_at INTEGER NOT NULL,
-			PRIMARY KEY(codex_home, provider_instance_id, native_id)
-		)
-	`;
-	yield* sql`
-		CREATE INDEX IF NOT EXISTS codex_sync_retired_natives_thread
-		ON codex_sync_retired_natives(thread_id)
-	`;
 	yield* sql`
 		CREATE TABLE IF NOT EXISTS codex_sync_activity (
 			id INTEGER PRIMARY KEY, codex_home TEXT NOT NULL, provider_instance_id TEXT NOT NULL,
@@ -288,8 +275,8 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 	let lastChangeKind = useDurableChange ? durableChange.kind : previousChange.kind;
 	let lastFullScanAt = null;
 	let reviewCount = 0;
+	let threadLockCount = 0;
 	let historyReviewCount = 0;
-	let sessionSwitchReviewCount = 0;
 	let nextHistoryAudit = 0;
 	let previousControls = null;
 	let previousIssueCodes = new Set();
@@ -1100,18 +1087,6 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			ORDER BY thread.deleted_at IS NOT NULL, binding.provider_instance_id IS NOT ${config.providerInstanceId}
 			LIMIT 1
 		`)[0];
-		if (!owner && (yield* sql`
-			SELECT 1 FROM codex_sync_retired_natives
-			WHERE codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId} AND native_id = ${source.id}
-		`).length > 0) {
-			// Its T3 conversation moved to a new Codex session. The import ID would be that same
-			// conversation, so the old Codex conversation is neither imported nor merged again.
-			if (!controls.paused) {
-				for (const task of openImageTasks(source.id)) yield* retireImageTask(task);
-			}
-			yield* saveInboundImages(source, 0, []);
-			return true;
-		}
 		if (owner?.deleted_at || (!owner && source.originator === "T3 Code")) {
 			if (owner?.deleted_at && !controls.paused) {
 				for (const task of openImageTasks(source.id)) yield* retireImageTask(task);
@@ -1977,147 +1952,147 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			AND provider_instance_id=${providerInstanceId} AND history_published=0
 	`;
 	const canUseCodexDirectory = () => connectionVerified && !codexDirectoryChanging(config) && codexDirectoryMatches(config);
-	// T3 can ask for a fresh native session when the paired one cannot take its context.
-	// The switch needs the user's approval, which is kept on a per-conversation review.
-	const sessionSwitchMessage = "这条对话需要改用新的 Codex 会话才能继续。请在 Codex T3 Sync 的「待核对」里点「改用新会话」，再回到 T3 重试。";
-	const sessionSwitchId = (threadId) => hashSyncKey(JSON.stringify(["sessionSwitch", codexHome, providerInstanceId, threadId]));
-	const sessionSwitchRequest = (request) => request.action === "allowNewSession";
-	const switchCodexSession = (threadId, pair, receipt) => gen$1(function* () {
-		const thread = (yield* sql`
-			SELECT thread.title, json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') AS native_id
-			FROM orchestration_v2_projection_threads AS thread
-			JOIN orchestration_v2_projection_provider_threads AS binding
-				ON binding.thread_id = thread.thread_id AND binding.provider_thread_id = thread.active_provider_thread_id
-			WHERE thread.thread_id = ${threadId} AND thread.deleted_at IS NULL
-				AND binding.provider_thread_id = ${pair.binding_id} AND binding.driver = 'codex'
-				AND binding.provider_instance_id = ${providerInstanceId}
-		`)[0];
-		// T3 transcript copies and unconfirmed pairs keep the earlier behaviour.
-		if (receipt || pair.creation_kind === "transcript" || pair.binding_id === "" || pair.history_published !== 1 ||
-			thread?.native_id !== pair.native_id) {
-			return yield* fail(new Error("这条对话已绑定 Codex。请重试续接原会话。"));
+	// A paired chat whose original Codex conversation cannot be continued. 强制解除 drops the messages
+	// that never reached Codex from T3's catch-up context, so T3 resumes the original conversation.
+	const threadLockedMessage = "这条对话的原 Codex 会话暂时续接不上。请在 Codex T3 Sync 的「待核对」里点「强制解除」，再回到 T3 重新发送。";
+	const legacyThreadLockedMessage = "这条对话已绑定 Codex。请重试续接原会话。";
+	const threadLockedId = (threadId) => hashSyncKey(JSON.stringify(["threadLocked", codexHome, providerInstanceId, threadId]));
+	const forceContinueRequest = (request) => request.action === "forceContinue";
+	const lockedFailure = (message) => typeof message === "string" && (message.includes("open in another Codex client") ||
+		message === threadLockedMessage || message === legacyThreadLockedMessage);
+	const busyRunStatuses = ["queued", "preparing", "starting", "running", "waiting"];
+	const openThreadLock = (threadId, nativeId, title, ordinal) => sql`
+		INSERT INTO codex_sync_reviews (id, codex_home, provider_instance_id, kind, thread_id, native_id, event_sequence,
+			title, created_at, updated_at, state)
+		VALUES (${threadLockedId(threadId)}, ${codexHome}, ${providerInstanceId}, 'threadLocked', ${threadId}, ${nativeId},
+			${ordinal}, ${title ?? null}, ${Date.now()}, ${Date.now()}, 'open')
+		ON CONFLICT(id) DO UPDATE SET native_id = excluded.native_id, title = excluded.title, updated_at = excluded.updated_at,
+			event_sequence = COALESCE(excluded.event_sequence, codex_sync_reviews.event_sequence),
+			result = CASE WHEN codex_sync_reviews.state = 'open' AND excluded.event_sequence IS NULL THEN codex_sync_reviews.result END,
+			request_id = CASE WHEN codex_sync_reviews.state = 'open' AND excluded.event_sequence IS NULL THEN codex_sync_reviews.request_id END,
+			created_at = CASE WHEN codex_sync_reviews.state = 'open' THEN codex_sync_reviews.created_at ELSE excluded.created_at END,
+			state = 'open'
+	`;
+	// Opens a review for each paired chat whose latest run failed on the original Codex conversation,
+	// and closes it once a later run completes. Returns the number of open reviews.
+	const auditThreadLocks = gen$1(function* () {
+		const rows = yield* sql`
+			SELECT pair.thread_id, pair.native_id, thread.title, run.ordinal, run.status,
+				(SELECT json_extract(item.payload_json, '$.failure.message') FROM orchestration_v2_projection_turn_items AS item
+					WHERE item.run_id = run.run_id AND item.type = 'error' ORDER BY item.ordinal DESC LIMIT 1) AS failure,
+				review.state AS review_state, review.event_sequence AS review_ordinal
+			FROM codex_sync_thread_pairs AS pair
+			JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = pair.thread_id AND thread.deleted_at IS NULL
+			JOIN orchestration_v2_projection_runs AS run ON run.thread_id = pair.thread_id
+				AND run.ordinal = (SELECT max(latest.ordinal) FROM orchestration_v2_projection_runs AS latest WHERE latest.thread_id = pair.thread_id)
+			LEFT JOIN codex_sync_reviews AS review ON review.codex_home = pair.codex_home
+				AND review.provider_instance_id = pair.provider_instance_id AND review.kind = 'threadLocked' AND review.thread_id = pair.thread_id
+			WHERE pair.codex_home = ${codexHome} AND pair.provider_instance_id = ${providerInstanceId} AND pair.binding_id <> ''
+				AND (run.status = 'failed' OR review.state = 'open')
+		`;
+		let open = 0;
+		for (const row of rows) {
+			if (row.status === "failed" && lockedFailure(row.failure)) {
+				open += 1;
+				if (row.review_state === "open" && (row.review_ordinal ?? 0) >= row.ordinal) continue;
+				yield* openThreadLock(row.thread_id, row.native_id, row.title, row.ordinal);
+			} else if (row.review_state === "open" && row.status === "completed") {
+				yield* sql`
+					UPDATE codex_sync_reviews SET state = 'closed', result = 'threadUnlocked', updated_at = ${Date.now()}
+					WHERE id = ${threadLockedId(row.thread_id)} AND kind = 'threadLocked' AND state = 'open'
+				`;
+				yield* changed("forceContinue", "toCodex", row.title, "threadUnlocked");
+			} else if (row.review_state === "open") open += 1;
 		}
-		const id = sessionSwitchId(threadId);
-		const review = (yield* sql`SELECT state, result, thread_id, native_id FROM codex_sync_reviews WHERE id = ${id}`)[0];
-		if (review?.state === "open" && review.result === "sessionSwitchAllowed" && review.thread_id === threadId &&
-			review.native_id === pair.native_id) {
-			// Only mark the old conversation here. Its pairing is retired after T3 has moved the
-			// binding, so a start that fails before then can simply be retried.
-			yield* sql`
-				INSERT INTO codex_sync_retired_natives (codex_home, provider_instance_id, native_id, thread_id, retired_at)
-				VALUES (${codexHome}, ${providerInstanceId}, ${pair.native_id}, ${threadId}, ${Date.now()})
-				ON CONFLICT(codex_home, provider_instance_id, native_id) DO NOTHING
-			`;
-			const marked = (yield* sql`
-				SELECT thread_id FROM codex_sync_retired_natives
-				WHERE codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId} AND native_id = ${pair.native_id}
-			`)[0];
-			if (marked?.thread_id !== threadId) return yield* fail(new Error("这条对话的 Codex 配对存在冲突，请先核对原会话。"));
-			return undefined;
-		}
-		const now = Date.now();
 		yield* sql`
-			INSERT INTO codex_sync_reviews (id, codex_home, provider_instance_id, kind, thread_id, native_id, title,
-				created_at, updated_at, state)
-			VALUES (${id}, ${codexHome}, ${providerInstanceId}, 'sessionSwitch', ${threadId}, ${pair.native_id},
-				${thread.title ?? null}, ${now}, ${now}, 'open')
-			ON CONFLICT(id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at, state = 'open',
-				thread_id = excluded.thread_id, native_id = excluded.native_id,
-				result = CASE WHEN codex_sync_reviews.state = 'open' AND codex_sync_reviews.native_id = excluded.native_id
-					THEN codex_sync_reviews.result END,
-				request_id = CASE WHEN codex_sync_reviews.state = 'open' AND codex_sync_reviews.native_id = excluded.native_id
-					THEN codex_sync_reviews.request_id END,
-				created_at = CASE WHEN codex_sync_reviews.state = 'open' AND codex_sync_reviews.native_id = excluded.native_id
-					THEN codex_sync_reviews.created_at ELSE excluded.created_at END
-		`;
-		return yield* fail(new Error(sessionSwitchMessage));
-	});
-	// Retire the old pairing once T3's binding points at another native conversation.
-	// Each step is idempotent, so the sync pass and a later Codex start can both run it.
-	const finishSessionSwitches = (threadId = null) => gen$1(function* () {
-		const switched = yield* sql`
-			SELECT retired.thread_id, retired.native_id, thread.title
-			FROM codex_sync_retired_natives AS retired
-			JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = retired.thread_id AND thread.deleted_at IS NULL
-			JOIN orchestration_v2_projection_provider_threads AS binding
-				ON binding.thread_id = thread.thread_id AND binding.provider_thread_id = thread.active_provider_thread_id
-			WHERE retired.codex_home = ${codexHome} AND retired.provider_instance_id = ${providerInstanceId}
-				AND (${threadId} IS NULL OR retired.thread_id = ${threadId})
-				AND binding.driver = 'codex' AND binding.provider_instance_id = ${providerInstanceId}
-				AND json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') IS NOT NULL
-				AND json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') <> retired.native_id
-				AND (EXISTS (
+			UPDATE codex_sync_reviews SET state = 'closed', result = 'threadUnlocked', updated_at = ${Date.now()}
+			WHERE codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId} AND kind = 'threadLocked' AND state = 'open'
+				AND NOT EXISTS (
 					SELECT 1 FROM codex_sync_thread_pairs AS pair
-					WHERE pair.thread_id = retired.thread_id AND pair.native_id = retired.native_id
-						AND pair.codex_home = retired.codex_home AND pair.provider_instance_id = retired.provider_instance_id
-				) OR EXISTS (
-					SELECT 1 FROM codex_sync_reviews AS review
-					WHERE review.codex_home = retired.codex_home AND review.provider_instance_id = retired.provider_instance_id
-						AND review.kind = 'sessionSwitch' AND review.state = 'open'
-						AND review.thread_id = retired.thread_id AND review.native_id = retired.native_id
-				))
+					JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = pair.thread_id AND thread.deleted_at IS NULL
+					WHERE pair.thread_id = codex_sync_reviews.thread_id AND pair.codex_home = codex_sync_reviews.codex_home
+						AND pair.provider_instance_id = codex_sync_reviews.provider_instance_id AND pair.binding_id <> ''
+				)
 		`;
-		for (const row of switched) {
-			const closed = yield* sql.withTransaction(gen$1(function* () {
-				yield* sql`
-					DELETE FROM codex_sync_thread_pairs
-					WHERE thread_id = ${row.thread_id} AND native_id = ${row.native_id}
-						AND codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
-				`;
-				yield* sql`
-					DELETE FROM codex_sync_rollout_checkpoints
-					WHERE codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
-						AND native_id = ${row.native_id} AND thread_id = ${row.thread_id}
-				`;
-				// A project check keyed to the old conversation would otherwise report a changed binding.
-				yield* sql`
-					UPDATE codex_sync_project_assignments SET native_id = NULL
-					WHERE codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
-						AND thread_id = ${row.thread_id} AND native_id = ${row.native_id}
-				`;
-				return yield* sql`
-					UPDATE codex_sync_reviews SET state = 'closed', result = 'sessionSwitched', updated_at = ${Date.now()}
-					WHERE id = ${sessionSwitchId(row.thread_id)} AND codex_home = ${codexHome}
-						AND provider_instance_id = ${providerInstanceId} AND kind = 'sessionSwitch' AND state = 'open'
-						AND native_id = ${row.native_id}
-					RETURNING id
-				`;
-			}));
-			if (closed.length > 0) {
-				yield* activity("sessionSwitch", "toCodex", row.title, "sessionSwitched").pipe(catchCause(() => succeed(undefined)));
-			}
-		}
+		return open;
 	});
-	const processSessionSwitchRequests = (requests) => gen$1(function* () {
-		for (const request of requests) {
-			const item = (yield* sql`
-				SELECT review.id, review.native_id, review.title, review.created_at, review.result, review.request_id
-				FROM codex_sync_reviews AS review
-				JOIN codex_sync_thread_pairs AS pair ON pair.thread_id = review.thread_id AND pair.native_id = review.native_id
-					AND pair.codex_home = review.codex_home AND pair.provider_instance_id = review.provider_instance_id
-					AND pair.binding_id <> ''
-				WHERE review.id = ${request.itemId} AND review.codex_home = ${codexHome}
-					AND review.provider_instance_id = ${providerInstanceId} AND review.kind = 'sessionSwitch' AND review.state = 'open'
+	const forceContinue = (request) => gen$1(function* () {
+		const review = (yield* sql`
+			SELECT thread_id, native_id, created_at FROM codex_sync_reviews
+			WHERE id = ${request.itemId} AND kind = 'threadLocked' AND state = 'open'
+				AND codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
+		`)[0];
+		if (!review || (request.configurationRevision ?? null) !== (config.configurationRevision ?? null) ||
+			(request.evidence != null && request.evidence !== String(review.created_at))) return "forceContinueChanged";
+		const threadId = ThreadId.make(review.thread_id);
+		return yield* threadCommands.withLock(threadId, gen$1(function* () {
+			const live = (yield* sql`
+				SELECT pair.binding_id, thread.provider_instance_id FROM codex_sync_thread_pairs AS pair
+				JOIN orchestration_v2_projection_threads AS thread
+					ON thread.thread_id = pair.thread_id AND thread.active_provider_thread_id = pair.binding_id
+				JOIN orchestration_v2_projection_provider_threads AS binding
+					ON binding.thread_id = pair.thread_id AND binding.provider_thread_id = pair.binding_id
+				WHERE pair.thread_id = ${review.thread_id} AND pair.native_id = ${review.native_id} AND pair.binding_id <> ''
+					AND pair.codex_home = ${codexHome} AND pair.provider_instance_id = ${providerInstanceId}
+					AND thread.deleted_at IS NULL AND thread.archived_at IS NULL AND binding.driver = 'codex'
+					AND json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') = pair.native_id
 			`)[0];
-			const valid = item !== undefined &&
-				(request.configurationRevision ?? null) === (config.configurationRevision ?? null) &&
-				(request.evidence == null || request.evidence === String(item.created_at));
-			if (valid) {
-				if (item.result !== "sessionSwitchAllowed" || item.request_id !== request.id) {
-					yield* sql`
-						UPDATE codex_sync_reviews SET result = 'sessionSwitchAllowed', request_id = ${request.id}, updated_at = ${Date.now()}
-						WHERE id = ${item.id} AND kind = 'sessionSwitch' AND state = 'open' AND native_id = ${item.native_id}
-					`;
-					yield* activity("sessionSwitch", "check", item.title, "sessionSwitchAllowed").pipe(catchCause(() => succeed(undefined)));
-				}
-			} else {
-				// A stale request never replaces an approval that is still waiting for T3.
-				yield* sql`
-					UPDATE codex_sync_reviews SET result = 'sessionSwitchChanged', request_id = ${request.id}, updated_at = ${Date.now()}
-					WHERE id = ${request.itemId} AND codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
-						AND kind = 'sessionSwitch' AND state = 'open' AND result IS NOT 'sessionSwitchAllowed'
-				`;
+			if (!live) return "forceContinueChanged";
+			const busy = yield* sql`
+				SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ${review.thread_id} AND status IN ${sql.in(busyRunStatuses)} LIMIT 1
+			`;
+			if (busy.length > 0) return "forceContinueBusy";
+			// Same selection as T3's retry handoff: failed runs on this binding whose prompt never reached Codex.
+			const records = yield* orchestrator.getThreadRecords(threadId, ["runs", "providerTurns", "turnItems", "contextHandoffs"]);
+			const binding = live.binding_id;
+			const delivered = new Set(records.providerTurns.filter((turn) => turn.promptDropped !== true).map((turn) => turn.runAttemptId));
+			const dropped = new Set(records.providerTurns.filter((turn) => turn.promptDropped === true).map((turn) => turn.runAttemptId));
+			const missed = records.runs.filter((run) => run.providerThreadId === binding &&
+				(run.status === "failed" || run.status === "interrupted" || (run.status === "cancelled" && dropped.has(run.activeAttemptId))) &&
+				!delivered.has(run.activeAttemptId)).sort((left, right) => left.ordinal - right.ordinal);
+			const settled = records.contextHandoffs.filter((handoff) => handoff.toProviderThreadId === binding &&
+				handoff.delivery?.nativeThreadId === review.native_id);
+			const covered = new Set(settled.filter((handoff) => handoff.delivery.status !== "pending")
+				.flatMap((handoff) => [...handoff.delivery.itemIds, ...(handoff.delivery.omittedItemIds ?? [])]));
+			const missedRuns = new Set(missed.map((run) => run.id));
+			const omitted = records.turnItems.filter((item) => item.runId != null && missedRuns.has(item.runId) && !covered.has(item.id))
+				.map((item) => item.id);
+			const at = dateTime(new Date().toISOString());
+			const handoffs = settled.filter((handoff) => handoff.delivery.status === "pending").map((handoff) => ({
+				...handoff, status: "superseded", delivery: { ...handoff.delivery, status: "inline" }, updatedAt: at
+			}));
+			if (omitted.length > 0) {
+				const last = missed.at(-1);
+				handoffs.push({
+					id: "context-handoff:codex-sync:force-continue:" + hashSyncKey(JSON.stringify([review.thread_id, request.id])),
+					transferId: null, threadId, targetRunId: last.id, fromProviderThreadIds: [binding], toProviderThreadId: binding,
+					coveredRunOrdinals: { from: Math.max(1, missed[0].ordinal), to: Math.max(1, last.ordinal) },
+					strategy: "delta_since_target_last_seen", status: "superseded", summaryMessageId: null, summaryText: "",
+					delivery: { nativeThreadId: review.native_id, status: "inline", itemIds: [], omittedItemIds: omitted },
+					createdByProviderInstanceId: null, createdAt: at, updatedAt: at
+				});
 			}
+			if (handoffs.length > 0) {
+				yield* eventSink.write({ events: handoffs.map((payload) => ({
+					id: EventId.make("codex-sync:force-continue:" + hashSyncKey(JSON.stringify([request.id, payload.id]))),
+					type: "context-handoff.updated", threadId, runId: payload.targetRunId,
+					providerInstanceId: live.provider_instance_id, occurredAt: at, payload
+				})) });
+			}
+			return "forceContinueReady";
+		}));
+	});
+	const processForceContinue = (requests) => gen$1(function* () {
+		for (const request of requests) {
+			const result = yield* forceContinue(request).pipe(catchCause(() =>
+				report("Could not force the Codex conversation to continue").pipe(as("forceContinueChanged"))));
+			const updated = yield* sql`
+				UPDATE codex_sync_reviews SET result = ${result}, request_id = ${request.id}, updated_at = ${Date.now()}
+				WHERE id = ${request.itemId} AND kind = 'threadLocked' AND state = 'open'
+					AND codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
+				RETURNING title
+			`;
+			if (result === "forceContinueReady") yield* changed("forceContinue", "check", updated[0]?.title, result);
 			yield* getSource(() => finishCodexReviewRequest(config, request.name));
 		}
 	});
@@ -2127,13 +2102,11 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			return yield* fail(new Error("请先核对这条对话绑定的 Codex 会话目录。"));
 		}
 		const thread = (yield* sql`
-			SELECT created_at,archived_at,deleted_at FROM orchestration_v2_projection_threads WHERE thread_id=${threadId}
+			SELECT created_at,archived_at,deleted_at,title FROM orchestration_v2_projection_threads WHERE thread_id=${threadId}
 		`)[0];
 		if (!thread || thread.deleted_at !== null || thread.archived_at !== null) {
 			return yield* fail(new Error("原 T3 对话已归档、删除或无法确认。"));
 		}
-		// An approved session switch may have completed since the last sync pass.
-		yield* finishSessionSwitches(threadId).pipe(catchCause(() => report("Could not finish a Codex session switch")));
 		const pair = yield* reserveHistoryPair(threadId, "native");
 		if (!pair || (nativeThreadId !== undefined && (nativeThreadId !== pair.native_id || pair.history_published !== 1))) {
 			return yield* fail(new Error("无法确认原 Codex 配对。"));
@@ -2143,7 +2116,14 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		`)[0];
 		if (receipt?.state === "copyRemoved") return yield* fail(new Error("Codex 副本已删除。可以用原提供方继续这条 T3 对话。"));
 		if (nativeThreadId !== undefined) return { threadId: pair.native_id };
-		if (forceNew) return yield* switchCodexSession(threadId, pair, receipt);
+		if (forceNew) {
+			// T3 wants to drop the original Codex conversation. Keep the pairing and offer 强制解除 instead.
+			if (receipt || pair.creation_kind === "transcript" || pair.binding_id === "") {
+				return yield* fail(new Error(legacyThreadLockedMessage));
+			}
+			yield* openThreadLock(threadId, pair.native_id, thread.title, null);
+			return yield* fail(new Error(threadLockedMessage));
+		}
 		if (receipt || pair.creation_kind === "transcript") {
 			if (receipt?.state !== "verified") {
 				const source = (yield* readTranscriptProject(threadId))[0];
@@ -3076,13 +3056,16 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		const requests = (yield* getSource(() => readCodexReviewRequests(config))).filter((request) =>
 			request.codexHome === codexHome && request.providerInstanceId === providerInstanceId && (
 				(imageRequest(request) && includesNewContent(imageTasks.get(request.itemId)?.at)) ||
-				projectRequest(request) || retryTranscriptRequest(request) || historyRequest(request) ||
-				sessionSwitchRequest(request)));
+				projectRequest(request) || retryTranscriptRequest(request) || historyRequest(request) || forceContinueRequest(request)));
 		const currentControls = JSON.stringify(controls);
 		if (previousControls !== currentControls) orcaBotChecks.clear();
 		const inboundRequests = requests.filter((request) => imageRequest(request) &&
 			request.codexHome === codexHome && request.providerInstanceId === providerInstanceId);
 		const historyRequests = requests.filter(historyRequest);
+		const forceRequests = requests.filter(forceContinueRequest);
+		if (forceRequests.length > 0) {
+			yield* processForceContinue(forceRequests).pipe(catchCause(() => report("Could not handle the force-continue requests")));
+		}
 		change.rescan ||= requests.some((request) => !imageRequest(request) && request.codexHome === codexHome) ||
 			!connectionVerified || previousControls !== currentControls || codexDirectoryChanging(config);
 		previousControls = currentControls;
@@ -3195,36 +3178,6 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			}
 			migratingProvider = false;
 		}
-		yield* finishSessionSwitches().pipe(catchCause(() => {
-			note("messages", "operationFailed");
-			return report("Could not finish a Codex session switch");
-		}));
-		yield* processSessionSwitchRequests(requests.filter(sessionSwitchRequest)).pipe(catchCause(() => {
-			note("messages", "operationFailed");
-			return report("Could not record a Codex session switch approval");
-		}));
-		if (!controls.paused) yield* gen$1(function* () {
-			// Screenshots still waiting for a conversation that was left behind by a session switch.
-			const left = yield* sql`
-				SELECT retired.native_id FROM codex_sync_retired_natives AS retired
-				LEFT JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = retired.thread_id
-				LEFT JOIN orchestration_v2_projection_provider_threads AS binding
-					ON binding.thread_id = thread.thread_id AND binding.provider_thread_id = thread.active_provider_thread_id
-				WHERE retired.codex_home = ${codexHome} AND retired.provider_instance_id = ${providerInstanceId}
-					AND json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') IS NOT retired.native_id
-					AND NOT EXISTS (
-						SELECT 1 FROM codex_sync_thread_pairs AS pair
-						WHERE pair.codex_home = retired.codex_home AND pair.provider_instance_id = retired.provider_instance_id
-							AND pair.native_id = retired.native_id
-					)
-			`;
-			for (const { native_id } of left) {
-				const waiting = inboundChecks.get(native_id);
-				const open = openImageTasks(native_id);
-				for (const task of open) yield* retireImageTask(task);
-				if (open.length > 0 || waiting) yield* saveInboundImages({ id: native_id }, 0, []);
-			}
-		}).pipe(catchCause(() => report("Could not retire screenshots from a replaced Codex session")));
 		yield* registerPairs(archiveStates, records).pipe(catchCause(() => {
 			note("messages", "operationFailed");
 			return report("Could not register the paired Codex conversations");
@@ -3384,13 +3337,9 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				historyReviewCount = history.reviews;
 			}
 		}
-		const switchReviews = (yield* sql`
-			SELECT COUNT(*) AS count FROM codex_sync_reviews
-			WHERE codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId}
-				AND kind = 'sessionSwitch' AND state = 'open'
-		`.pipe(catchCause(() => succeed(null))))?.[0]?.count;
-		if (switchReviews != null) sessionSwitchReviewCount = Number(switchReviews);
-		reviewCount = (assignmentStatus?.review ?? 0) + historyReviewCount + sessionSwitchReviewCount;
+		threadLockCount = yield* auditThreadLocks.pipe(catchCause(() =>
+			report("Could not check the paired chats that failed to continue").pipe(as(threadLockCount))));
+		reviewCount = (assignmentStatus?.review ?? 0) + historyReviewCount + threadLockCount;
 		pending.projects = pendingProjectAlignments;
 		phase = controls.paused ? "paused"
 			: issues.size > 0 || Object.values(pending).some((count) => count === null || count > 0) ? "attention" : "ready";

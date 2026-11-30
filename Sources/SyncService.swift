@@ -549,13 +549,13 @@ struct SyncService: Sendable {
         let health = workerHealth(config: config, pid: workerProcess(for: job)?.healthPID ?? job)
         return try withLocalDatabase(stateDB) { database in
             let reviews = try localRows(database: database, sql: """
-                SELECT id, kind, title, created_at, result, request_id FROM codex_sync_reviews
+                SELECT id, kind, title, created_at, result, request_id, native_id FROM codex_sync_reviews
                 WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state = 'open'
-                    AND kind IN ('directoryConflict', 'missingNative', 'missingT3', 'sessionSwitch') ORDER BY created_at, id
+                    AND kind IN ('directoryConflict', 'missingNative', 'missingT3', 'threadLocked') ORDER BY created_at, id
                 """, arguments: arguments) {
                     SyncReview(id: sqliteString($0, 0) ?? "", kind: sqliteString($0, 1) ?? "",
                                title: sqliteString($0, 2), occurredAt: sqlite3_column_int64($0, 3),
-                               result: sqliteString($0, 4), requestId: sqliteString($0, 5))
+                               result: sqliteString($0, 4), requestId: sqliteString($0, 5), nativeId: sqliteString($0, 6))
                 }
             let activity = try localRows(database: database, sql: """
                 SELECT id, kind, direction, title, occurred_at, result FROM codex_sync_activity
@@ -622,14 +622,73 @@ struct SyncService: Sendable {
         return try enqueueReview(item.id, action: .restoreHistory, evidence: String(item.occurredAt), home: home, revision: revision)
     }
 
-    /// Lets T3 continue a paired chat in a fresh Codex session; the engine moves the pairing on the next attempt.
-    func requestSessionSwitch(_ item: SyncReview, home: String, revision: String?) throws -> String {
-        guard item.isSessionSwitch else { throw SyncError("这条记录不能改用新会话。") }
+    /// Codex programs outside this sync service that hold the writer lock of a paired conversation.
+    func codexLockHolders(_ item: SyncReview) throws -> [CodexLockHolder] {
+        guard item.isThreadLocked, let native = item.nativeId,
+              native.range(of: #"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"#, options: .regularExpression) != nil
+        else { return [] }
+        let config = try settings()
+        let lock = URL(fileURLWithPath: config.codexHome).appendingPathComponent("thread-writer-locks/\(native).lock")
+        guard fs.fileExists(atPath: lock.path) else { return [] }
+        let opened = try command("/usr/sbin/lsof", ["-w", "-t", lock.path], timeout: 4)
+        guard opened.status == 0 || opened.status == 1 else { throw SyncError("暂时无法确认是谁占用了这条 Codex 会话。") }
+        let holders = Set(opened.output.split(whereSeparator: \.isNewline).compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) })
+        guard !holders.isEmpty else { return [] }
+        let table = try command("/bin/ps", ["-axo", "pid=,ppid=,command="], timeout: 4)
+        var parent: [Int32: Int32] = [:]
+        var commandLine: [Int32: String] = [:]
+        for line in table.output.split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+            guard fields.count == 3, let pid = Int32(fields[0]), let ppid = Int32(fields[1]) else { continue }
+            parent[pid] = ppid
+            commandLine[pid] = String(fields[2])
+        }
+        // T3 and the sync reader run under this service's launchd job; they are the intended writers.
+        // Without the job PID they cannot be told apart from other Codex programs, so nothing is ended.
+        guard let job = jobPID() else { throw SyncError("同步后台没有运行，暂时不能强制解除。") }
+        func ownedBySync(_ pid: Int32) -> Bool {
+            var current = pid
+            for _ in 0..<64 {
+                if current == job { return true }
+                guard let next = parent[current], next > 1, next != current else { return false }
+                current = next
+            }
+            return false
+        }
+        return holders.filter { $0 > 1 && $0 != getpid() && !ownedBySync($0) }.sorted().map { pid in
+            let line = commandLine[pid] ?? ""
+            let name: String
+            if line.contains("/ChatGPT.app/") || line.contains("/Codex.app/") { name = "Codex 桌面版" }
+            else if line.range(of: #"(^|/)codex( |$)"#, options: .regularExpression) != nil { name = "Codex 命令行" }
+            else if line.contains("Code Helper") || line.contains("Cursor") || line.contains("Windsurf") { name = "编辑器里的 Codex 插件" }
+            else { name = URL(fileURLWithPath: String(line.split(separator: " ").first ?? "")).lastPathComponent }
+            return CodexLockHolder(pid: pid, name: name.isEmpty ? "Codex" : name)
+        }
+    }
+
+    /// Ends the Codex programs holding the conversation, then asks the engine to continue in the original conversation.
+    func forceContinue(_ item: SyncReview, home: String, revision: String?) throws -> String {
+        guard item.isThreadLocked else { throw SyncError("这条记录不能强制解除。") }
         let current = try operations()
         guard current.home == home, current.revision == revision,
               current.reviews.contains(where: { $0.id == item.id && $0.kind == item.kind && $0.occurredAt == item.occurredAt })
         else { throw SyncError("这条对话的状态已变化，请刷新后再试。") }
-        return try enqueueReview(item.id, action: .allowNewSession, evidence: String(item.occurredAt), home: home, revision: revision)
+        let holders = try codexLockHolders(item)
+        if !holders.isEmpty {
+            holders.forEach { _ = Darwin.kill($0.pid, SIGTERM) }
+            let deadline = Date().addingTimeInterval(4)
+            var remaining = holders
+            while !remaining.isEmpty && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.2)
+                remaining = remaining.filter { Darwin.kill($0.pid, 0) == 0 }
+            }
+            remaining.forEach { _ = Darwin.kill($0.pid, SIGKILL) }
+            Thread.sleep(forTimeInterval: 0.3)
+            if let still = try codexLockHolders(item).first {
+                throw SyncError("\(still.name) 仍占用这条会话。请在 \(still.name) 里关闭这条对话后再试。")
+            }
+        }
+        return try enqueueReview(item.id, action: .forceContinue, evidence: String(item.occurredAt), home: home, revision: revision)
     }
 
     func inboundImagePreview(_ item: SyncInboundImageTask) throws -> Data? {
@@ -803,7 +862,8 @@ struct SyncService: Sendable {
         guard !fs.fileExists(atPath: directoryChange.path) else { throw SyncError("请先恢复上次目录配置。") }
         let application = try resolveT3(config.t3Application ?? "")
         try requireCompatibleT3(application)
-        if jobPID() != nil { try requireIdleT3() }
+        // Updating the sync component takes priority over chats that are still running in T3:
+        // they are interrupted when the background restarts, and T3 marks them as interrupted.
         let stage = support.appendingPathComponent(".repair-\(UUID().uuidString)")
         let prepared = stage.appendingPathComponent("prepared")
         try fs.createDirectory(at: prepared, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -823,7 +883,6 @@ struct SyncService: Sendable {
         if let originalAgent, !ownsLaunchAgent(originalAgent) { throw SyncError("此 Mac 的后台服务启动配置已改动。") }
         let wasLoaded = try loadedJobInfo() != nil
         if wasLoaded {
-            if jobPID() != nil { try requireIdleT3() }
             try unloadJob()
         } else if localServerResponds() {
             throw SyncError("本机 3773 端口已经有一个服务在运行。")

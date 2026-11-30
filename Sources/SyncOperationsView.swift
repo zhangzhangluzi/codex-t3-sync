@@ -11,6 +11,8 @@ struct SyncOperationsView: View {
     @State private var direction = "all"
     @State private var selectedImage: SyncInboundImageTask?
     @State private var selectedHistory: SyncReview?
+    /// Codex programs found holding the conversation when 强制解除 was clicked.
+    @State private var lockHolders: [CodexLockHolder] = []
     @State private var submitting = Set<String>()
     @State private var requested = [String: String]()
     @State private var feedback: String?
@@ -92,13 +94,13 @@ struct SyncOperationsView: View {
             submissions.removeAll()
         }
         .alert(item: $selectedHistory) { item in
-            item.isSessionSwitch ? Alert(
-                title: Text("改用新的 Codex 会话？"),
-                message: Text("「\(item.title ?? "此对话")」会在 Codex 里另开一条新会话继续，T3 会把之前的内容整理后带过去。原 Codex 会话保留为历史，不再接收新消息。同步配对会改到新会话。"),
-                primaryButton: .default(Text("改用新会话")) {
+            item.isThreadLocked ? Alert(
+                title: Text("强制解除「\(item.title ?? "此对话")」？"),
+                message: Text(forceContinueMessage),
+                primaryButton: .destructive(Text("强制解除")) {
                     if let details {
                         let service = self.service
-                        submit(item.id) { try service.requestSessionSwitch(item, home: details.home, revision: details.revision) }
+                        submit(item.id) { try service.forceContinue(item, home: details.home, revision: details.revision) }
                     }
                 },
                 secondaryButton: .cancel(Text("取消"))
@@ -211,25 +213,39 @@ struct SyncOperationsView: View {
         .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
     }
 
+    private var forceContinueMessage: String {
+        let skipped = "之前没送达 Codex 的几条消息不再补发，T3 里仍保留它们。之后的消息继续写入原 Codex 会话。"
+        guard !lockHolders.isEmpty else { return skipped }
+        let names = Array(Set(lockHolders.map(\.name))).sorted().joined(separator: "、")
+        return "\(names)正在占用这条会话，会被强制关闭；如果它正在回复，这一轮会中断。\n\n" + skipped
+    }
+
+    private func confirmForceContinue(_ item: SyncReview) {
+        let service = self.service
+        Task {
+            let holders = await blocking(.userInitiated) { (try? service.codexLockHolders(item)) ?? [] }
+            lockHolders = holders
+            selectedHistory = item
+        }
+    }
+
     private func review(_ item: SyncReview, details: SyncOperationDetails) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(item.title ?? item.label).font(.headline).lineLimit(2)
             Text([item.direction, date(item.occurredAt), item.title == nil ? nil : item.label]
                 .compactMap { $0 }.joined(separator: " · ")).foregroundStyle(.secondary).font(.callout)
-            if item.isSessionSwitch {
+            if item.isThreadLocked {
                 let awaiting = requested[item.id].map { $0 != item.requestId } ?? false
                 if awaiting {
-                    Text("后台正在处理").font(.callout).foregroundStyle(.secondary)
+                    Text("后台正在解除").font(.callout).foregroundStyle(.secondary)
                 } else if let result = item.resultLabel {
                     Text(result).font(.callout).foregroundStyle(.secondary)
                 } else {
-                    Text("原 Codex 会话剩余的上下文不够，T3 需要另开一条 Codex 会话才能继续这条对话。")
+                    Text("T3 续接原 Codex 会话时失败了。强制解除后，会回到原会话继续。")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                if item.result != "sessionSwitchAllowed" {
-                    Button("改用新会话…") { selectedHistory = item }
-                        .disabled(submitting.contains(item.id) || awaiting)
-                }
+                Button("强制解除…") { confirmForceContinue(item) }
+                    .disabled(submitting.contains(item.id) || awaiting)
             } else if let destination = item.historyDestination {
                 let awaiting = requested[item.id].map { $0 != item.requestId } ?? false
                 if awaiting || item.result == "historyRestoreIndexing" {
