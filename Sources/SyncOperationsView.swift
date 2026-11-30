@@ -97,7 +97,8 @@ struct SyncOperationsView: View {
         .task {
             var observedHealth: Int64?
             while !Task.isCancelled {
-                let heartbeat = service.menuHealth()?.updatedAt
+                let service = self.service
+                let heartbeat = await Task.detached(priority: .utility) { service.menuHealth()?.updatedAt }.value
                 let awaitingAssignment = details?.assignments.contains { item in
                     requested[item.id].map { $0 != item.requestId } ?? false
                 } ?? false

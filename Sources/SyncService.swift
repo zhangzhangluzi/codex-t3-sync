@@ -65,10 +65,13 @@ private struct WorkerProcess: Decodable {
     let handoff: Bool?
 
     var healthPID: Int32? { mode == .standby ? lastWorkerPID : workerPID }
-    var observerExpired: Bool {
+    var observerExpired: Bool { observerExpired(at: Date().timeIntervalSince1970) }
+
+    /// A check stamped in the future (clock change, corrupt file) is treated as expired, like a stale one.
+    func observerExpired(at now: TimeInterval) -> Bool {
         guard mode == .standby else { return false }
         guard let observed = observerCheckedAt else { return true }
-        return !(0...30).contains(Date().timeIntervalSince1970 - Double(observed) / 1000)
+        return !(0...30).contains(now - Double(observed) / 1000)
     }
 }
 
@@ -227,12 +230,14 @@ struct SyncService: Sendable {
         let controls = config.flatMap { try? readControls(configuration: $0) }
         var snapshot = config.flatMap { workerHealth(config: $0, pid: standby ? process?.healthPID : pid) }
         snapshot?.standby = standby
-        snapshot?.observerExpired = process?.observerExpired
+        let now = Date().timeIntervalSince1970
+        let processObserverExpired = process?.observerExpired(at: now)
+        snapshot?.observerExpired = processObserverExpired
         snapshot?.handoff = process?.handoff
-        let observerExpired = process?.observerExpired == true
+        let observerExpired = processObserverExpired == true
         let reachable = standby || process?.mode == .offline ? snapshot != nil && !observerExpired : pid != nil && localServerResponds()
         let healthExpired = observerExpired || (!standby && (snapshot.map {
-            let age = Date().timeIntervalSince1970 - Double($0.updatedAt) / 1000
+            let age = now - Double($0.updatedAt) / 1000
             return !(0...35).contains(age)
         } ?? false))
         return SyncStatus(
@@ -296,6 +301,15 @@ struct SyncService: Sendable {
 
     private func controlsDigest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Hashes a file in 1 MB chunks so large bundles never sit in memory at once.
+    private func fileDigest(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private func readControlAuthority(configuration: SyncConfiguration) throws -> ControlAuthority {
@@ -513,13 +527,14 @@ struct SyncService: Sendable {
         let process = (try? Data(contentsOf: workerProcessFile)).flatMap {
             try? JSONDecoder().decode(WorkerProcess.self, from: $0)
         }
+        let now = Date().timeIntervalSince1970
         if let process, process.mode == .standby, process.lastWorkerPID == health.workerPID,
            process.supervisorPID > 0, Darwin.kill(process.supervisorPID, 0) == 0,
            let config = try? savedConfiguration(), config.codexHome == health.codexHome,
            config.configurationRevision == health.configurationRevision {
             health.standby = true
-            health.observerExpired = process.observerExpired
-        } else if !(0...35).contains(Date().timeIntervalSince1970 - Double(health.updatedAt) / 1000) ||
+            health.observerExpired = process.observerExpired(at: now)
+        } else if !(0...35).contains(now - Double(health.updatedAt) / 1000) ||
                     Darwin.kill(health.workerPID, 0) != 0 {
             return nil
         }
@@ -530,54 +545,56 @@ struct SyncService: Sendable {
     func operations() throws -> SyncOperationDetails {
         let config = try settings()
         let arguments = [config.codexHome, config.providerInstanceId]
-        let reviews = try localRows(in: stateDB, sql: """
-            SELECT id, kind, title, created_at, result, request_id FROM codex_sync_reviews
-            WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state = 'open'
-                AND kind IN ('directoryConflict', 'missingNative', 'missingT3') ORDER BY created_at, id
-            """, arguments: arguments) {
-                SyncReview(id: sqliteString($0, 0) ?? "", kind: sqliteString($0, 1) ?? "",
-                           title: sqliteString($0, 2), occurredAt: sqlite3_column_int64($0, 3),
-                           result: sqliteString($0, 4), requestId: sqliteString($0, 5))
-            }
-        let activity = try localRows(in: stateDB, sql: """
-            SELECT id, kind, direction, title, occurred_at, result FROM codex_sync_activity
-            WHERE codex_home = ?1 AND provider_instance_id = ?2 AND kind NOT IN ('archive', 'delete') ORDER BY id DESC LIMIT 200
-            """, arguments: arguments) {
-                SyncActivity(id: sqlite3_column_int64($0, 0), kind: sqliteString($0, 1) ?? "",
-                             direction: sqliteString($0, 2) ?? "", title: sqliteString($0, 3),
-                             occurredAt: sqlite3_column_int64($0, 4), result: sqliteString($0, 5) ?? "")
-            }
-        let hasAssignments = try localRows(in: stateDB, sql: """
-            SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'codex_sync_project_assignments'
-            """) { sqlite3_column_int($0, 0) == 1 }.first == true
-        let assignments = hasAssignments ? try localRows(in: stateDB, sql: """
-            SELECT id, title, project_title, workspace_root, state, reason, checked_at, retry_after,
-                repairable, evidence, request_id FROM codex_sync_project_assignments
-            WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state IN ('waiting', 'review')
-            ORDER BY state = 'review' DESC, checked_at DESC, id
-            """, arguments: arguments) {
-                SyncProjectAssignment(id: sqliteString($0, 0) ?? "", title: sqliteString($0, 1) ?? "对话",
-                    projectTitle: sqliteString($0, 2) ?? "项目", workspaceRoot: sqliteString($0, 3) ?? "",
-                    state: sqliteString($0, 4) ?? "review", reason: sqliteString($0, 5) ?? "",
-                    checkedAt: sqlite3_column_int64($0, 6),
-                    retryAt: sqlite3_column_type($0, 7) == SQLITE_NULL ? nil : sqlite3_column_int64($0, 7),
-                    repairable: sqlite3_column_int($0, 8) != 0, evidence: sqliteString($0, 9) ?? "",
-                    requestId: sqliteString($0, 10))
-            } : []
         let job = jobPID()
         let health = workerHealth(config: config, pid: workerProcess(for: job)?.healthPID ?? job)
-        let hasImages = try localRows(in: stateDB, sql: """
-            SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'codex_sync_inbound_attachments'
-            """) { sqlite3_column_int($0, 0) == 1 }.first == true
-        let records = hasImages ? try localRows(in: stateDB, sql: """
-            SELECT payload_json FROM codex_sync_inbound_attachments
-            WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state IN ('review', 'queued')
-            ORDER BY thread_id, json_extract(payload_json, '$.at'), json_extract(payload_json, '$.index'), id
-            """, arguments: arguments) { sqliteString($0, 0) ?? "" } : []
-        let images = try records.map { try JSONDecoder().decode(SyncInboundImageTask.self, from: Data($0.utf8)) }
-        return SyncOperationDetails(home: config.codexHome, revision: config.configurationRevision, reviews: reviews,
-                                    activity: activity, assignments: assignments, assignmentAudit: health?.assignmentAudit,
-                                    transcriptQueue: health?.transcriptQueue ?? [], inboundImages: images)
+        return try withLocalDatabase(stateDB) { database in
+            let reviews = try localRows(database: database, sql: """
+                SELECT id, kind, title, created_at, result, request_id FROM codex_sync_reviews
+                WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state = 'open'
+                    AND kind IN ('directoryConflict', 'missingNative', 'missingT3') ORDER BY created_at, id
+                """, arguments: arguments) {
+                    SyncReview(id: sqliteString($0, 0) ?? "", kind: sqliteString($0, 1) ?? "",
+                               title: sqliteString($0, 2), occurredAt: sqlite3_column_int64($0, 3),
+                               result: sqliteString($0, 4), requestId: sqliteString($0, 5))
+                }
+            let activity = try localRows(database: database, sql: """
+                SELECT id, kind, direction, title, occurred_at, result FROM codex_sync_activity
+                WHERE codex_home = ?1 AND provider_instance_id = ?2 AND kind NOT IN ('archive', 'delete') ORDER BY id DESC LIMIT 200
+                """, arguments: arguments) {
+                    SyncActivity(id: sqlite3_column_int64($0, 0), kind: sqliteString($0, 1) ?? "",
+                                 direction: sqliteString($0, 2) ?? "", title: sqliteString($0, 3),
+                                 occurredAt: sqlite3_column_int64($0, 4), result: sqliteString($0, 5) ?? "")
+                }
+            let hasAssignments = try localRows(database: database, sql: """
+                SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'codex_sync_project_assignments'
+                """) { sqlite3_column_int($0, 0) == 1 }.first == true
+            let assignments = hasAssignments ? try localRows(database: database, sql: """
+                SELECT id, title, project_title, workspace_root, state, reason, checked_at, retry_after,
+                    repairable, evidence, request_id FROM codex_sync_project_assignments
+                WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state IN ('waiting', 'review')
+                ORDER BY state = 'review' DESC, checked_at DESC, id
+                """, arguments: arguments) {
+                    SyncProjectAssignment(id: sqliteString($0, 0) ?? "", title: sqliteString($0, 1) ?? "对话",
+                        projectTitle: sqliteString($0, 2) ?? "项目", workspaceRoot: sqliteString($0, 3) ?? "",
+                        state: sqliteString($0, 4) ?? "review", reason: sqliteString($0, 5) ?? "",
+                        checkedAt: sqlite3_column_int64($0, 6),
+                        retryAt: sqlite3_column_type($0, 7) == SQLITE_NULL ? nil : sqlite3_column_int64($0, 7),
+                        repairable: sqlite3_column_int($0, 8) != 0, evidence: sqliteString($0, 9) ?? "",
+                        requestId: sqliteString($0, 10))
+                } : []
+            let hasImages = try localRows(database: database, sql: """
+                SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'codex_sync_inbound_attachments'
+                """) { sqlite3_column_int($0, 0) == 1 }.first == true
+            let records = hasImages ? try localRows(database: database, sql: """
+                SELECT payload_json FROM codex_sync_inbound_attachments
+                WHERE codex_home = ?1 AND provider_instance_id = ?2 AND state IN ('review', 'queued')
+                ORDER BY thread_id, json_extract(payload_json, '$.at'), json_extract(payload_json, '$.index'), id
+                """, arguments: arguments) { sqliteString($0, 0) ?? "" } : []
+            let images = try records.map { try JSONDecoder().decode(SyncInboundImageTask.self, from: Data($0.utf8)) }
+            return SyncOperationDetails(home: config.codexHome, revision: config.configurationRevision, reviews: reviews,
+                                        activity: activity, assignments: assignments, assignmentAudit: health?.assignmentAudit,
+                                        transcriptQueue: health?.transcriptQueue ?? [], inboundImages: images)
+        }
     }
 
     func requestAssignment(_ item: SyncProjectAssignment, action: SyncReviewAction, home: String, revision: String?) throws -> String {
@@ -710,13 +727,12 @@ struct SyncService: Sendable {
         let target = directory ?? support
         let engine = try engineManifest(at: target)
         for (path, expectedHash) in engine.files {
-            let data = try Data(contentsOf: target.appendingPathComponent(path), options: [.mappedIfSafe])
-            let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let actual = try fileDigest(target.appendingPathComponent(path))
             guard actual == expectedHash else { throw SyncError("同步组件校验失败。\((path as NSString).lastPathComponent)") }
         }
         let helper = target.appendingPathComponent(engine.helperFilename)
         guard let expected = engine.helperDigest, fs.isExecutableFile(atPath: helper.path),
-              controlsDigest(try Data(contentsOf: helper)) == expected else {
+              try fileDigest(helper) == expected else {
             throw SyncError("同步组件校验失败。")
         }
     }
@@ -1533,6 +1549,11 @@ private func command(_ executable: String, _ args: [String], timeout: Double = 1
     try task.run()
     guard completed.wait(timeout: .now() + timeout) == .success else {
         task.terminate()
+        // Give SIGTERM a moment, then force it, and always reap so no zombie is left behind.
+        if completed.wait(timeout: .now() + 2) != .success, task.isRunning {
+            Darwin.kill(task.processIdentifier, SIGKILL)
+            _ = completed.wait(timeout: .now() + 2)
+        }
         throw SyncError("本地操作超时。")
     }
     return CommandResult(status: task.terminationStatus, output: try String(contentsOf: output, encoding: .utf8))

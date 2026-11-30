@@ -836,6 +836,7 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var menuChange: NSMenuItem?
     private var menuIssues: NSMenuItem?
     private var menuTimer: Timer?
+    private var menuRefreshing = false
     private var preferenceObserver: AnyCancellable?
     private var failureKey: String?
     private var failureSince: Date?
@@ -936,17 +937,28 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         statusItem = item
         refreshMenuStatus(service.menuHealth())
         let timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                let health = self.service.menuHealth()
-                self.refreshMenuStatus(health)
-                if let panel = self.panel, panel.isVisible, !panel.isMiniaturized {
-                    self.model.pollStatus(health: health, force: false)
-                }
-            }
+            Task { @MainActor in self?.refreshMenuInBackground() }
         }
         timer.tolerance = 1
         menuTimer = timer
+    }
+
+    /// Reads the health files on a utility queue; only the UI update runs on the main actor.
+    private func refreshMenuInBackground() {
+        guard !menuRefreshing else { return }
+        menuRefreshing = true
+        let service = self.service
+        Task {
+            let (health, failure) = await Task.detached(priority: .utility) {
+                let health = service.menuHealth()
+                return (health, health == nil ? service.startupFailureSnapshot() : nil)
+            }.value
+            menuRefreshing = false
+            refreshMenuStatus(health, failure: failure)
+            if let panel, panel.isVisible, !panel.isMiniaturized {
+                model.pollStatus(health: health, force: false)
+            }
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -957,7 +969,10 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func refreshMenuStatus(_ health: SyncHealth?) {
-        let failure = health == nil ? service.startupFailureSnapshot() : nil
+        refreshMenuStatus(health, failure: health == nil ? service.startupFailureSnapshot() : nil)
+    }
+
+    private func refreshMenuStatus(_ health: SyncHealth?, failure: WorkerStartupFailure?) {
         let exceptions = health?.issues.filter { !$0.isWaiting && $0.code != "inboundImageReview" } ?? []
         let review = health?.reviewCount ?? 0
         let images = health?.pending?.inboundImageReviews ?? 0

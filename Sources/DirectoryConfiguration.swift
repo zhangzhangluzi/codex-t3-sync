@@ -144,21 +144,34 @@ struct LocalCodexDirectory {
     }
 }
 
-func localRows<Value>(in url: URL, sql: String, arguments: [String] = [],
-                      of transform: (OpaquePointer) -> Value) throws -> [Value] {
+/// SQLite's `SQLITE_TRANSIENT` macro (`(sqlite3_destructor_type)-1`) is not imported into Swift;
+/// it tells SQLite to copy bound text before `sqlite3_bind_text` returns.
+private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+/// Opens one read-only connection for a batch of queries.
+func withLocalDatabase<Result>(_ url: URL, _ body: (OpaquePointer) throws -> Result) throws -> Result {
     var database: OpaquePointer?
     let opened = sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READONLY, nil)
     defer { sqlite3_close(database) }
-    guard opened == SQLITE_OK else { throw SyncError("暂时读不到本地数据库。") }
+    guard opened == SQLITE_OK, let database else { throw SyncError("暂时读不到本地数据库。") }
     sqlite3_busy_timeout(database, 500)
+    return try body(database)
+}
+
+func localRows<Value>(in url: URL, sql: String, arguments: [String] = [],
+                      of transform: (OpaquePointer) -> Value) throws -> [Value] {
+    try withLocalDatabase(url) { try localRows(database: $0, sql: sql, arguments: arguments, of: transform) }
+}
+
+func localRows<Value>(database: OpaquePointer, sql: String, arguments: [String] = [],
+                      of transform: (OpaquePointer) -> Value) throws -> [Value] {
     var statement: OpaquePointer?
     defer { sqlite3_finalize(statement) }
     guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
         throw SyncError("暂时读不到本地数据库记录。\n\(String(cString: sqlite3_errmsg(database)))")
     }
     for (index, argument) in arguments.enumerated() {
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        guard sqlite3_bind_text(statement, Int32(index + 1), argument, -1, transient) == SQLITE_OK else {
+        guard sqlite3_bind_text(statement, Int32(index + 1), argument, -1, sqliteTransient) == SQLITE_OK else {
             throw SyncError("无法核对本地配对记录。")
         }
     }
