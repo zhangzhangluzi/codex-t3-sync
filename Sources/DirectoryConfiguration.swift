@@ -64,9 +64,34 @@ struct DirectoryRecovery: Codable {
     let proposedT3Settings: Data?
 }
 
+struct DirectoryIdentity {
+    let legacy: String
+    let value: String
+
+    init(path: String, attributes: stat) {
+        legacy = "\(UInt32(bitPattern: attributes.st_dev)):\(attributes.st_ino)"
+        let folder = URL(fileURLWithPath: path, isDirectory: true)
+        let birth = attributes.st_birthtimespec
+        if birth.tv_sec > 0, let rawUUID = try? folder.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString,
+           rawUUID != "00000000-0000-0000-0000-000000000000", let uuid = UUID(uuidString: rawUUID) {
+            value = "v2:\(uuid.uuidString.lowercased()):\(attributes.st_ino):\(birth.tv_sec):\(birth.tv_nsec)"
+        } else {
+            value = legacy
+        }
+    }
+
+    init?(canonicalPath path: String) {
+        var attributes = stat()
+        guard LocalCodexDirectory.canonical(path) == path, lstat(path, &attributes) == 0,
+              (attributes.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        self.init(path: path, attributes: attributes)
+    }
+}
+
 struct LocalCodexDirectory {
     let path: String
     let identity: String
+    let legacyIdentity: String
     let sessions: Int
 
     init(path: String) throws {
@@ -118,7 +143,9 @@ struct LocalCodexDirectory {
             sessions = count
         }
         self.path = canonical
-        identity = "\(UInt32(bitPattern: attributes.st_dev)):\(attributes.st_ino)"
+        let binding = DirectoryIdentity(path: canonical, attributes: attributes)
+        identity = binding.value
+        legacyIdentity = binding.legacy
     }
 
     static func expand(_ raw: String, at home: URL) -> String {

@@ -468,14 +468,18 @@ struct SyncService: Sendable {
             var controls = try readControls(configuration: config)
             let root = try canonicalProjectRoot(path)
             guard root == controls.projectRoot else { throw SyncError("请选择当前设定的 T3 新项目文件夹。") }
-            var attributes = stat()
-            guard lstat(root, &attributes) == 0, (attributes.st_mode & S_IFMT) == S_IFDIR else {
+            guard let binding = DirectoryIdentity(canonicalPath: root) else {
                 throw SyncError("无法核对 T3 新项目文件夹。")
             }
-            let identity = "\(attributes.st_dev):\(attributes.st_ino)"
-            if let trust = controls.newProjectTrust, trust.root == root, trust.rootIdentity == identity { return }
+            if let trust = controls.newProjectTrust, trust.root == root,
+               trust.rootIdentity == binding.value || trust.rootIdentity == binding.legacy {
+                guard trust.rootIdentity != binding.value else { return }
+                controls.newProjectTrust = NewProjectTrust(root: root, rootIdentity: binding.value, afterSequence: trust.afterSequence)
+                try writeControls(encodeControls(controls, configuration: config), configuration: config)
+                return
+            }
             let latestSequence = try count("SELECT coalesce(max(sequence), 0) FROM orchestration_events")
-            controls.newProjectTrust = NewProjectTrust(root: root, rootIdentity: identity, afterSequence: latestSequence)
+            controls.newProjectTrust = NewProjectTrust(root: root, rootIdentity: binding.value, afterSequence: latestSequence)
             try writeControls(encodeControls(controls, configuration: config), configuration: config)
         }
     }
@@ -877,6 +881,33 @@ struct SyncService: Sendable {
         try swapRuntime(from: prepared, stage: stage, application: application)
     }
 
+    private func stableBindingUpdate(launchAgent: Data?, wasLoaded: Bool) throws
+        -> (configuration: Data, controls: Data, recovery: DirectoryRecovery)? {
+        let config = try savedConfiguration()
+        guard let current = try optionalData(at: configuration), let savedIdentity = config.directoryIdentity,
+              let directory = DirectoryIdentity(canonicalPath: config.codexHome),
+              savedIdentity == directory.legacy || savedIdentity == directory.value,
+              let controls = try? readControls(configuration: config) else { return nil }
+        var updated = try object(current)
+        updated["directoryIdentity"] = directory.value
+        var policy = try object(try optionalData(at: controlsFile(for: config.profileId)))
+        let trustUpdate: Bool
+        if let trust = controls.newProjectTrust, controls.projectRoot == trust.root,
+           let root = DirectoryIdentity(canonicalPath: trust.root), trust.rootIdentity == root.legacy,
+           root.value != root.legacy, var saved = policy["newProjectTrust"] as? [String: Any] {
+            saved["rootIdentity"] = root.value
+            policy["newProjectTrust"] = saved
+            trustUpdate = true
+        } else {
+            trustUpdate = false
+        }
+        guard savedIdentity != directory.value || trustUpdate else { return nil }
+        let recovery = DirectoryRecovery(configuration: current, controls: try optionalData(at: controlsFile(for: config.profileId)),
+            controlAuthority: try optionalData(at: controlAuthorityFile(for: config.profileId)), profileId: config.profileId,
+            launchAgent: launchAgent, wasLoaded: wasLoaded, t3Settings: nil, proposedT3Settings: nil)
+        return (try json(updated), try json(policy), recovery)
+    }
+
     private func swapRuntime(from prepared: URL, stage: URL, application: URL) throws {
         let backup = stage.appendingPathComponent("previous")
         try fs.createDirectory(at: backup, withIntermediateDirectories: false)
@@ -891,6 +922,7 @@ struct SyncService: Sendable {
 
         var movedToBackup: [String] = []
         var installed: [String] = []
+        var bindingRecovery: DirectoryRecovery?
         do {
             let engine = try engineManifest(at: prepared)
             if engine.verifiedControls == true { try migrateVerifiedControls() }
@@ -904,6 +936,13 @@ struct SyncService: Sendable {
                 try fs.moveItem(at: prepared.appendingPathComponent(name), to: target)
                 installed.append(name)
             }
+            if let binding = try stableBindingUpdate(launchAgent: originalAgent, wasLoaded: wasLoaded) {
+                try put(encode(binding.recovery), at: directoryChange)
+                bindingRecovery = binding.recovery
+                try put(binding.configuration, at: configuration)
+                try writeControls(binding.controls, configuration: savedConfiguration())
+                try put(nil, at: directoryChange)
+            }
             try bootstrapJob()
             try waitForServer(after: nil)
         } catch let failure {
@@ -912,6 +951,12 @@ struct SyncService: Sendable {
                 for name in installed.reversed() { try fs.removeItem(at: support.appendingPathComponent(name)) }
                 for name in movedToBackup.reversed() {
                     try fs.moveItem(at: backup.appendingPathComponent(name), to: support.appendingPathComponent(name))
+                }
+                if let recovery = bindingRecovery {
+                    try put(recovery.configuration, at: configuration)
+                    try put(recovery.controlAuthority, at: controlAuthorityFile(for: recovery.profileId))
+                    try put(recovery.controls, at: controlsFile(for: recovery.profileId))
+                    try put(nil, at: directoryChange)
                 }
                 try put(originalAgent, at: launchAgent)
                 if wasLoaded {
@@ -1185,7 +1230,7 @@ struct SyncService: Sendable {
         let same = active?.codexHome == target.path
         let stored = same ? current : try readProfile(home: target.path)
         let saved = try stored.map { try JSONDecoder().decode(SyncConfiguration.self, from: $0) }
-        if let identity = saved?.directoryIdentity, identity != target.identity {
+        if let identity = saved?.directoryIdentity, identity != target.identity && identity != target.legacyIdentity {
             throw SyncError("这个路径现在指向另一份目录。请恢复原目录，或用另一个路径配置这份目录。")
         }
         let change: DirectoryTest.Change = same ? .same : (saved != nil ? .restore : (active == nil ? .first : .new))

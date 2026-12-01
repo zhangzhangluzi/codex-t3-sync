@@ -3,12 +3,33 @@
 #include <ImageIO/ImageIO.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
+
+static int directory_identity(const char *path) {
+    int folder = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (folder == -1) return EXIT_FAILURE;
+    struct stat info;
+    struct attrlist attributes = { .bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_INFO | ATTR_VOL_UUID };
+    struct { uint32_t length; uuid_t uuid; } volume;
+    int valid = fstat(folder, &info) == 0 && S_ISDIR(info.st_mode) && info.st_birthtimespec.tv_sec > 0 &&
+        fgetattrlist(folder, &attributes, &volume, sizeof(volume), 0) == 0 &&
+        volume.length == sizeof(volume) && !uuid_is_null(volume.uuid);
+    close(folder);
+    if (!valid) return EXIT_FAILURE;
+    char uuid[37];
+    uuid_unparse_lower(volume.uuid, uuid);
+    printf("v2:%s:%" PRIu64 ":%" PRId64 ":%ld\n", uuid, (uint64_t)info.st_ino,
+           (int64_t)info.st_birthtimespec.tv_sec, info.st_birthtimespec.tv_nsec);
+    return EXIT_SUCCESS;
+}
 
 static int thread_uuid(const char *value) {
     if (strlen(value) != 36) return 0;
@@ -144,6 +165,7 @@ static int decode_codex_image(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--directory-identity") == 0) return directory_identity(argv[2]);
     if (argc == 2 && strcmp(argv[1], "--decode-codex-image") == 0) return decode_codex_image();
     if (argc == 4 && strcmp(argv[1], "--hold-transcript-writer") == 0) {
         return hold_transcript_writer(argv[2], argv[3]);

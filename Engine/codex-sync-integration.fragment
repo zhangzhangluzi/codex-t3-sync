@@ -1696,7 +1696,8 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		if (current.newProjectTrust === null || row.sequence <= current.newProjectTrust.afterSequence ||
 			!canAlignProjects(current) || row.workspace_root !== root || row.created_root !== root ||
 			!row.command_id.startsWith(`named-project:${row.project_id}:`)) return false;
-		const identity = newT3ProjectFolderIdentity(root, current);
+		const recordedIdentity = row.command_id.slice(`named-project:${row.project_id}:`.length);
+		const identity = newT3ProjectFolderIdentity(root, current, config, recordedIdentity);
 		return identity !== null && row.command_id === `named-project:${row.project_id}:${identity}`;
 	};
 	let nextProjectCheck = 0;
@@ -1995,8 +1996,8 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			created_at = CASE WHEN codex_sync_reviews.state = 'open' THEN codex_sync_reviews.created_at ELSE excluded.created_at END,
 			state = 'open'
 	`;
-	// Opens a review for each paired chat whose latest run failed on the original Codex conversation,
-	// and closes it once a later run completes. Returns the number of open reviews.
+	// Track failed continuations of the currently selected Codex binding. Switching providers
+	// makes that review inactive while preserving the original pair and its messages.
 	const auditThreadLocks = gen$1(function* () {
 		const rows = yield* sql`
 			SELECT pair.thread_id, pair.native_id, thread.title, run.ordinal, run.status,
@@ -2005,10 +2006,13 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				review.state AS review_state, review.event_sequence AS review_ordinal
 			FROM codex_sync_thread_pairs AS pair
 			JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = pair.thread_id AND thread.deleted_at IS NULL
-			JOIN orchestration_v2_projection_runs AS run ON run.thread_id = pair.thread_id
-				AND run.ordinal = (SELECT max(latest.ordinal) FROM orchestration_v2_projection_runs AS latest WHERE latest.thread_id = pair.thread_id)
+				AND thread.provider_instance_id = pair.provider_instance_id AND thread.active_provider_thread_id = pair.binding_id
+			LEFT JOIN orchestration_v2_projection_runs AS run ON run.thread_id = pair.thread_id AND run.provider_thread_id = pair.binding_id
+				AND run.ordinal = (SELECT max(latest.ordinal) FROM orchestration_v2_projection_runs AS latest
+					WHERE latest.thread_id = pair.thread_id AND latest.provider_thread_id = pair.binding_id)
 			LEFT JOIN codex_sync_reviews AS review ON review.codex_home = pair.codex_home
 				AND review.provider_instance_id = pair.provider_instance_id AND review.kind = 'threadLocked' AND review.thread_id = pair.thread_id
+				AND review.native_id = pair.native_id
 			WHERE pair.codex_home = ${codexHome} AND pair.provider_instance_id = ${providerInstanceId} AND pair.binding_id <> ''
 				AND (run.status = 'failed' OR review.state = 'open')
 		`;
@@ -2027,13 +2031,15 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 			} else if (row.review_state === "open") open += 1;
 		}
 		yield* sql`
-			UPDATE codex_sync_reviews SET state = 'closed', result = 'threadUnlocked', updated_at = ${Date.now()}
+			UPDATE codex_sync_reviews SET state = 'closed', result = 'threadBindingInactive', updated_at = ${Date.now()}
 			WHERE codex_home = ${codexHome} AND provider_instance_id = ${providerInstanceId} AND kind = 'threadLocked' AND state = 'open'
 				AND NOT EXISTS (
 					SELECT 1 FROM codex_sync_thread_pairs AS pair
 					JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = pair.thread_id AND thread.deleted_at IS NULL
 					WHERE pair.thread_id = codex_sync_reviews.thread_id AND pair.codex_home = codex_sync_reviews.codex_home
+						AND pair.native_id = codex_sync_reviews.native_id
 						AND pair.provider_instance_id = codex_sync_reviews.provider_instance_id AND pair.binding_id <> ''
+						AND thread.provider_instance_id = pair.provider_instance_id AND thread.active_provider_thread_id = pair.binding_id
 				)
 		`;
 		return open;
@@ -2056,6 +2062,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 					ON binding.thread_id = pair.thread_id AND binding.provider_thread_id = pair.binding_id
 				WHERE pair.thread_id = ${review.thread_id} AND pair.native_id = ${review.native_id} AND pair.binding_id <> ''
 					AND pair.codex_home = ${codexHome} AND pair.provider_instance_id = ${providerInstanceId}
+					AND thread.provider_instance_id = pair.provider_instance_id
 					AND thread.deleted_at IS NULL AND thread.archived_at IS NULL AND binding.driver = 'codex'
 					AND json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') = pair.native_id
 			`)[0];

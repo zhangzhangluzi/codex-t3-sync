@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, existsSync, lstatSync, readFileSync, realpathSync, statSync, watch } from 'node:fs';
 import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
@@ -11,6 +11,9 @@ import { fileURLToPath } from 'node:url';
 
 const desktopProjectMappingKey = 'app-server-project-id-by-legacy-project-id-by-host';
 const nativeThreadIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const legacyDirectoryPattern = /^\d+:\d+$/;
+const stableDirectoryPattern = /^v2:([0-9a-f-]{36}):\d+:\d+:\d{1,9}$/;
+const directoryProofs = new Map();
 const reviewRequestName = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/;
 const reviewActions = new Set([
   'checkProject', 'repairProject', 'keepProject', 'retryTranscript',
@@ -967,7 +970,7 @@ export function readCodexSyncConfig() {
     throw new Error('Invalid imported Codex conversation settings');
   }
   if ((config.profileId !== undefined && config.profileId !== createHash('sha256').update(config.codexHome).digest('hex')) ||
-      (config.directoryIdentity !== undefined && !/^\d+:\d+$/.test(config.directoryIdentity))) {
+      (config.directoryIdentity !== undefined && !validDirectoryIdentity(config.directoryIdentity))) {
     throw new Error('Invalid Codex directory binding');
   }
   const state = config.profileId === undefined ? path : join(dirname(path), 'connections', config.profileId, 'state');
@@ -1003,12 +1006,38 @@ export function codexDirectoryChanging(config) {
   return existsSync(config.directoryChangePath);
 }
 
+function validDirectoryIdentity(value) {
+  return typeof value === 'string' && (legacyDirectoryPattern.test(value) || stableDirectoryPattern.test(value));
+}
+
+function stableDirectoryIdentity(volume, metadata) {
+  const birth = metadata.birthtimeNs;
+  return `v2:${volume}:${metadata.ino}:${birth / 1000000000n}:${birth % 1000000000n}`;
+}
+
+function directoryIdentityMatches(config, path, metadata, saved) {
+  if (saved === undefined || saved === `${metadata.dev}:${metadata.ino}`) return true;
+  const expected = stableDirectoryPattern.exec(saved);
+  if (!expected || saved !== stableDirectoryIdentity(expected[1], metadata)) return false;
+  // The device number is useful as a process-local cache key, but macOS can reassign it on reboot.
+  const stamp = `${metadata.dev}:${metadata.ino}:${metadata.birthtimeNs}`;
+  const known = directoryProofs.get(path);
+  if (known?.stamp === stamp) return saved === known.identity;
+  const proof = spawnSync(config.nativeHelperBinary, ['--directory-identity', path], {
+    encoding: 'utf8', timeout: 2000, maxBuffer: 256,
+  });
+  const identity = proof.status === 0 ? proof.stdout.trim() : '';
+  const measured = stableDirectoryPattern.exec(identity);
+  if (!measured || identity !== stableDirectoryIdentity(measured[1], metadata)) return false;
+  directoryProofs.set(path, { stamp, identity });
+  return saved === identity;
+}
+
 export function codexDirectoryMatches(config) {
   try {
     const path = realpathSync(config.codexHome);
     const metadata = statSync(path, { bigint: true });
-    return path === config.codexHome && metadata.isDirectory() &&
-      (config.directoryIdentity === undefined || config.directoryIdentity === `${metadata.dev}:${metadata.ino}`);
+    return path === config.codexHome && metadata.isDirectory() && directoryIdentityMatches(config, path, metadata, config.directoryIdentity);
   } catch {
     return false;
   }
@@ -1035,7 +1064,7 @@ export function readCodexSyncControls(config) {
       (conversationSyncFrom !== null && (!Number.isSafeInteger(conversationSyncFrom) ||
         conversationSyncFrom < 0 || conversationSyncFrom > 8640000000000000)) ||
       (newProjectTrust !== null && (typeof newProjectTrust.root !== 'string' || !isAbsolute(newProjectTrust.root) ||
-        typeof newProjectTrust.rootIdentity !== 'string' || !/^\d+:\d+$/.test(newProjectTrust.rootIdentity) ||
+        !validDirectoryIdentity(newProjectTrust.rootIdentity) ||
         !Number.isSafeInteger(newProjectTrust.afterSequence) || newProjectTrust.afterSequence < 0)) ||
       (projectRoot !== null && (typeof projectRoot !== 'string' || !isAbsolute(projectRoot))) ||
       !Array.isArray(retainedProjects) || retainedProjects.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
@@ -1050,20 +1079,22 @@ export function readCodexSyncControls(config) {
     projectAddAfter: saved.projectAddAfter, retainedProjects, conversationSyncFrom, newProjectTrust };
 }
 
-export function newT3ProjectFolderIdentity(root, controls) {
+export function newT3ProjectFolderIdentity(root, controls, config, recordedIdentity) {
   try {
-    if (controls === undefined) {
-      const config = readCodexSyncConfig();
-      if (config === null) return null;
-      controls = readCodexSyncControls(config);
-    }
+    config ??= readCodexSyncConfig();
+    if (config === null) return null;
+    controls ??= readCodexSyncControls(config);
     const scope = controls.newProjectTrust;
     if (scope === null || controls.projectRoot !== scope.root || dirname(root) !== scope.root ||
         realpathSync(root) !== root) return null;
     const parent = lstatSync(scope.root, { bigint: true });
     const folder = lstatSync(root, { bigint: true });
-    if (!parent.isDirectory() || scope.rootIdentity !== `${parent.dev}:${parent.ino}` || !folder.isDirectory()) return null;
-    return `${folder.dev}:${folder.ino}:${folder.birthtimeNs}`;
+    if (!parent.isDirectory() || !folder.isDirectory() ||
+        !directoryIdentityMatches(config, scope.root, parent, scope.rootIdentity)) return null;
+    const legacy = `${folder.dev}:${folder.ino}:${folder.birthtimeNs}`;
+    const volume = stableDirectoryPattern.exec(scope.rootIdentity)?.[1];
+    if (!volume || recordedIdentity === legacy) return legacy;
+    return folder.dev === parent.dev && folder.birthtimeNs > 0n ? stableDirectoryIdentity(volume, folder) : null;
   } catch {
     return null;
   }
