@@ -37,7 +37,7 @@ struct SyncIssue: Codable, Equatable, Identifiable, Sendable {
              "projectChatWaitingForRegistration", "projectChatBusy", "projectChatPaused", "projectChatAwaitingFirstMessage",
              "transcriptBusy", "transcriptPaused", "transcriptWriterBusy", "transcriptWaitingScreenshot",
              "transcriptChecking", "transcriptWaitingForCodexList", "transcriptChanged", "inboundImagesPending", "checkingInboundImages", "waitingCodexIndex",
-             "waitingMigration", "pausedPending", "waitingLoginStart", "historyChangesPending", "historyDeleteBusy":
+             "waitingMigration", "pausedPending", "waitingLoginStart", "historyChangesPending", "historyDeleteBusy", "codexSidebarCleanupRetry":
             true
         default:
             false
@@ -58,6 +58,7 @@ struct SyncIssue: Codable, Equatable, Identifiable, Sendable {
         case "historyChangesPending": "等待处理会话删除或回补"
         case "historyDeleteBusy": "等待 T3 结束当前回复后同步删除"
         case "codexDeleteRetry": "Codex 会话删除尚未确认，等待重试"
+        case "codexSidebarCleanupRetry": "等待清理 Codex 侧栏的已删除会话"
         case "t3DeleteRetry": "T3 会话删除尚未确认，等待重试"
         case "inboundImagesPending": "等待补传 Codex 截图到 T3"
         case "inboundImageReview": "旧截图需处理"

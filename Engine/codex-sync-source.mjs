@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const desktopProjectMappingKey = 'app-server-project-id-by-legacy-project-id-by-host';
 const nativeThreadIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -1731,6 +1731,33 @@ export async function readCodexDesktopProjectRoots(codexHome) {
   return roots;
 }
 
+function withCodexDesktopThreadCatalog(codexHome, readOnly, operation) {
+  const directory = join(codexHome, 'sqlite');
+  const path = join(directory, 'codex.db');
+  const owner = process.getuid();
+  const parent = lstatSync(directory, { throwIfNoEntry: false });
+  if (!parent?.isDirectory() || parent.uid !== owner) return null;
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (!file?.isFile() || file.uid !== owner) return null;
+
+  const url = pathToFileURL(path);
+  url.searchParams.set('mode', readOnly ? 'ro' : 'rw');
+  const database = new DatabaseSync(url.href, { readOnly });
+  try {
+    // A catalog lock must not keep the T3 event loop waiting.
+    database.exec('PRAGMA busy_timeout = 150');
+    const { amount } = database.prepare(`SELECT count(*) AS amount FROM sqlite_schema WHERE type='table' AND name IN (
+      'local_thread_catalog', 'local_thread_catalog_hosts', 'local_thread_catalog_metadata',
+      'local_thread_catalog_sync_state', 'local_thread_catalog_scan_checkpoints', 'local_thread_catalog_scan_entries')`).get();
+    if (amount !== 6 || database.prepare("SELECT host_kind FROM local_thread_catalog_hosts WHERE host_id='local'").get()?.host_kind !== 'local') {
+      return null;
+    }
+    return operation(database);
+  } finally {
+    database.close();
+  }
+}
+
 export async function codexDesktopWorkspaceRoot(path) {
   if (!isAbsolute(path)) throw new Error('A Codex project needs an absolute local folder');
   const canonical = await realpath(path);
@@ -2715,6 +2742,54 @@ export class CodexHistoryReader {
     this.#inventory?.records.delete(nativeId);
     this.#inventory?.present.delete(nativeId);
     return 'deleted';
+  }
+
+  deletedDesktopEntries(nativeIds) {
+    return withCodexDesktopThreadCatalog(this.config.codexHome, true, (database) => {
+      const entry = database.prepare("SELECT 1 FROM local_thread_catalog WHERE host_id='local' AND thread_id=?");
+      return [...nativeIds].filter((id) => nativeThreadIdPattern.test(id) && entry.get(id));
+    }) ?? [];
+  }
+
+  async removeDeletedDesktopEntry(nativeId, canApply) {
+    if (!nativeThreadIdPattern.test(nativeId) || !canApply()) return 'changed';
+    const result = await withTranscriptWriter(this.config, nativeId, async (stillLocked) => {
+      if (await this.hasNativeThread(nativeId) ||
+          (await codexImageHistoryFiles(this.config.codexHome, new Set([nativeId]), true)).length > 0) {
+        return { state: 'changed' };
+      }
+      const state = withCodexDesktopThreadCatalog(this.config.codexHome, false, (database) => {
+        database.exec('BEGIN IMMEDIATE');
+        try {
+          if (!stillLocked() || !canApply()) {
+            database.exec('ROLLBACK');
+            return 'changed';
+          }
+          const removed = database.prepare(`DELETE FROM local_thread_catalog
+            WHERE host_id='local' AND thread_id=? RETURNING missing_candidate`).get(nativeId);
+          if (removed) {
+            // Advance the observation so an already-running catalog scan cannot reuse its old result.
+            if (database.prepare(`UPDATE local_thread_catalog_sync_state SET observation_sequence=observation_sequence+1
+              WHERE host_id='local'`).run().changes !== 1) throw new Error('The local Codex catalog has no sync state');
+            if (database.prepare("SELECT 1 FROM local_thread_catalog_scan_checkpoints WHERE host_id='local'").get()) {
+              database.prepare(`INSERT INTO local_thread_catalog_scan_entries(host_id,thread_id,removed) VALUES('local',?,1)
+                ON CONFLICT(host_id,thread_id) DO UPDATE SET removed=1`).run(nativeId);
+            }
+            if (removed.missing_candidate === 0 && database.prepare(`UPDATE local_thread_catalog_metadata
+              SET catalog_revision=catalog_revision+1 WHERE id=1`).run().changes !== 1) {
+              throw new Error('The local Codex catalog has no revision');
+            }
+          }
+          database.exec('COMMIT');
+          return removed ? 'removed' : 'missing';
+        } catch (error) {
+          database.exec('ROLLBACK');
+          throw error;
+        }
+      });
+      return { state: state ?? 'changed' };
+    });
+    return result.state;
   }
 
   async hasNativeThread(nativeId) {

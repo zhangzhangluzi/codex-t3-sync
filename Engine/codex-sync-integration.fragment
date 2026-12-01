@@ -2959,6 +2959,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 		});
 		const submitted = new Set(requests.map(({ itemId }) => itemId));
 		const underReview = new Set();
+		const desktopCleanup = new Map();
 		const nowMs = Date.now();
 		const legacyBackups = yield* getSource(() => deletedConversationBackupTimes(config.deletedConversationsPath,
 			new Set(pairs.filter((pair) => pair.deleted_at != null && pair.deletion_synced_at === null &&
@@ -3008,6 +3009,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				const syncedToT3 = event?.command_id?.startsWith("codex-sync:delete:");
 				const legacyBackup = stored === null && (legacyBackups.get(pair.native_id) ?? -1) >= deletedAt;
 				if (!source) {
+					if (event || acknowledged || intent || legacyBackup) desktopCleanup.set(pair.native_id, pair);
 					if (!controls.paused && !acknowledged && (intent || syncedToT3 || legacyBackup)) {
 						yield* saveDeletionState(pair, deletedAt, intent);
 					}
@@ -3045,6 +3047,7 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 					const result = yield* deleteHistoryInCodex(pair, source, planned).pipe(catchCause(() =>
 						report("Could not delete the Codex conversation of a deleted T3 chat").pipe(as("unconfirmed"))));
 					if (result === "deleted" || result === "missing") {
+						desktopCleanup.set(pair.native_id, pair);
 						yield* closeHistoryReviews(pair, "deletedInCodex");
 						if (result === "deleted") yield* changed("delete", "toCodex", source.name ?? pair.title);
 					} else {
@@ -3087,6 +3090,25 @@ const startCodexHistorySync = fn("startCodexHistorySync")(function* (deps) {
 				yield* reviewOutcome(id, restoreResult, null, false);
 			}
 			underReview.add(id);
+		}
+		if (desktopCleanup.size > 0 && canAssignProject()) {
+			const entries = yield* getSource(async () => reader.deletedDesktopEntries(desktopCleanup.keys())).pipe(catchCause(() =>
+				report("Could not inspect the Codex sidebar after deleting a conversation").pipe(as(null))));
+			const batch = entries?.slice(0, 10) ?? [];
+			let remaining = entries === null ? 1 : entries.length - batch.length;
+			for (const nativeId of batch) {
+				const pair = desktopCleanup.get(nativeId);
+				const result = yield* threadCommands.withLock(ThreadId.make(pair.thread_id), gen$1(function* () {
+					const live = (yield* historyPairs(pair.thread_id))[0];
+					if (!live?.t3_id || live.native_id !== nativeId || live.deleted_at !== pair.deleted_at || !canAssignProject()) return "changed";
+					return yield* getSource(() => reader.removeDeletedDesktopEntry(nativeId, canAssignProject));
+				})).pipe(catchCause(() => report("Could not clear a deleted conversation from the Codex sidebar").pipe(as("retry"))));
+				if (result !== "removed" && result !== "missing") remaining += 1;
+			}
+			if (remaining > 0) {
+				waiting += remaining;
+				note("delete", "codexSidebarCleanupRetry", remaining);
+			}
 		}
 		for (const item of prior) {
 			if (!underReview.has(item.id) && !submitted.has(item.id)) {

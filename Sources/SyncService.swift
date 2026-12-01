@@ -822,6 +822,14 @@ struct SyncService: Sendable {
         try withServiceLock { try restartService() }
     }
 
+    func resumeInstalledBackground() throws {
+        guard fs.fileExists(atPath: launchAgent.path) else { return }
+        try withServiceLock {
+            guard fs.fileExists(atPath: launchAgent.path), try loadedJobInfo() == nil else { return }
+            try restartService()
+        }
+    }
+
     private func restartService() throws {
         let config = try settings()
         guard !fs.fileExists(atPath: directoryChange.path) else { throw SyncError("请先恢复上次目录配置。") }
@@ -1038,15 +1046,22 @@ struct SyncService: Sendable {
                                 clientArchiveSHA256: archive == nil ? nil : engine.archiveSHA256)
     }
 
+    func stopBackground() throws {
+        try withServiceLock { try stopLoadedBackground() }
+    }
+
+    private func stopLoadedBackground() throws {
+        if let data = try optionalData(at: launchAgent), !ownsLaunchAgent(data) {
+            throw SyncError("后台启动配置已改动，需要先核对。")
+        }
+        guard let info = try loadedJobInfo() else { return }
+        if pid(in: info) != nil { try requireIdleT3() }
+        try unloadJob()
+    }
+
     func removeBackground() throws {
         try withServiceLock {
-            if let data = try optionalData(at: launchAgent), !ownsLaunchAgent(data) {
-                throw SyncError("后台启动配置已改动，需要先核对。")
-            }
-            // A launchctl timeout throws here, so the plist is never removed while the job may still be loaded.
-            let info = try loadedJobInfo()
-            if pid(in: info) != nil { try requireIdleT3() }
-            if info != nil { try unloadJob() }
+            try stopLoadedBackground()
             try put(nil, at: launchAgent)
             try put(nil, at: startupFailureFile)
             try put(nil, at: healthFile)

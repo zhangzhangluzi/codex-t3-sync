@@ -7,6 +7,7 @@ import UserNotifications
 
 private enum Action: Sendable {
     case refresh, verify, restart, repair, removeBackground, startSyncForLogin, restoreControls
+    case resumeInstalledBackground, stopBackgroundForQuit
     case save(controls: SyncControls?, opensAtLogin: Bool?, preferences: SyncPreferences? = nil)
     case testDirectory(DirectoryDraft), applyDirectory(DirectoryTest), recoverDirectory(DirectoryRecoveryChoice)
 
@@ -38,12 +39,13 @@ private final class SyncModel: ObservableObject {
     private var statusPoll: Task<Void, Never>?
     private var lastProbe: ContinuousClock.Instant?
     private var lastProbedHealth: SyncHealth?
-    private var quitReply: (() -> Void)?
+    private var quitReply: ((Bool) -> Void)?
 
     var opensAtLogin: Bool { isLoginItemRegistered(loginItemStatus) }
     var requestedOpensAtLogin: Bool { pendingOpensAtLogin ?? opensAtLogin }
 
     func setOpensAtLogin(_ value: Bool) {
+        guard quitReply == nil else { return }
         guard working else { return run(.save(controls: nil, opensAtLogin: value)) }
         pendingOpensAtLogin = value == opensAtLogin ? nil : value
     }
@@ -121,6 +123,12 @@ private final class SyncModel: ObservableObject {
                 self.hasError = failed
             }
             self.working = false
+            if case .stopBackgroundForQuit = action {
+                let reply = self.quitReply
+                self.quitReply = nil
+                reply?(!failed)
+                return
+            }
             if let pending = self.pendingOpensAtLogin {
                 self.pendingOpensAtLogin = nil
                 if pending != self.opensAtLogin {
@@ -128,8 +136,7 @@ private final class SyncModel: ObservableObject {
                     return self.run(.save(controls: nil, opensAtLogin: pending))
                 }
             }
-            self.quitReply?()
-            self.quitReply = nil
+            if self.quitReply != nil { self.run(.stopBackgroundForQuit) }
         }
     }
 
@@ -147,6 +154,11 @@ private final class SyncModel: ObservableObject {
             case .restart:
                 try await blocking { try service.restart() }
                 result = "后台服务已就绪。"
+            case .resumeInstalledBackground:
+                try await blocking { try service.resumeInstalledBackground() }
+            case .stopBackgroundForQuit:
+                try await blocking { try service.stopBackground() }
+                return (nil, nil, false, nil)
             case .repair:
                 try await blocking { try service.repair() }
                 result = "同步组件已就绪。"
@@ -209,10 +221,10 @@ private final class SyncModel: ObservableObject {
         }
     }
 
-    func finishBeforeQuitting(_ reply: @escaping () -> Void) -> Bool {
-        guard working else { return false }
+    func requestQuit(_ reply: @escaping (Bool) -> Void) {
+        guard quitReply == nil else { return }
         quitReply = reply
-        return true
+        if !working { run(.stopBackgroundForQuit) }
     }
 
     func openLog() {
@@ -910,6 +922,7 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             .removeDuplicates()
             .sink { [weak self] preferences in self?.applyVisibility(preferences) }
         showPanel()
+        model.run(.resumeInstalledBackground)
     }
 
     private func applyVisibility(_ preferences: SyncPreferences) {
@@ -938,10 +951,11 @@ private final class WindowDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if model.finishBeforeQuitting({ sender.reply(toApplicationShouldTerminate: true) }) {
-            return .terminateLater
+        model.requestQuit { [weak self] stopped in
+            sender.reply(toApplicationShouldTerminate: stopped)
+            if !stopped { self?.showPanel() }
         }
-        return .terminateNow
+        return .terminateLater
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -1158,6 +1172,9 @@ enum Entry {
             case ["--update-engine"]:
                 try service.repair()
                 print("同步组件已就绪")
+            case ["--stop-background"]:
+                try service.stopBackground()
+                print("同步后台已停止")
             case let arguments where arguments.count == 2 && arguments[0] == "--configure-project-sync":
                 try service.configureProjectSync(root: arguments[1])
                 print("已保存新项目目录和对话写入起点")
